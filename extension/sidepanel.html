@@ -9,14 +9,12 @@
   </head>
   <body>
     <div class="frame" id="panel">
+      <nav class="tabs" aria-label="Quick jump" id="tabs"></nav>
       <header class="hdr" id="hdr"></header>
-      <nav class="tabs" role="tablist" aria-label="Views" id="tabs">
-        <button type="button" role="tab" id="tab-live" aria-controls="views" data-view="live">Live</button>
-        <button type="button" role="tab" id="tab-sessions" aria-controls="views" data-view="sessions">Sessions</button>
-        <button type="button" class="gear" id="gear" aria-label="Settings" aria-pressed="false">⚙</button>
-      </nav>
-      <main id="views" role="tabpanel"></main>
+      <main id="views"></main>
+      <footer class="ftr" id="ftr"></footer>
       <div class="popover" id="popover" role="dialog" aria-label="Variable actions" hidden></div>
+      <div class="pill-tip" id="pill-tip" role="tooltip" hidden></div>
       <div class="shot-preview" id="shot-preview" hidden></div>
       <div class="toast" id="toast" role="status" hidden></div>
       <div class="sr-only" id="announce" aria-live="polite"></div>

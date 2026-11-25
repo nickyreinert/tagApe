@@ -1,6 +1,6 @@
 // Service worker: owns recording state and is the only writer of recording data (docs/spec/architecture.md §4, §6).
 // All listeners are registered synchronously at top level so webRequest events wake the worker.
-import { run, req, deleteSession, deleteAllSessions, DEFAULT_SETTINGS } from './lib/store.js';
+import { run, req, deleteSession, deleteAllSessions, clearSessionData, DEFAULT_SETTINGS } from './lib/store.js';
 import { detect, compilePatterns, readBody, maskRequest, stripQuery, parseRequest, failedEvent } from './lib/parse.js';
 
 const log = (msg, extra) => console.log('[aajr]', msg, extra ?? '');
@@ -95,6 +95,7 @@ async function capture(d) {
   await serial(() => store(d, kind, capture_id, sid, settings)).catch((e) => fail('storage', e));
 }
 
+const PAGE_SHOT_DELAY = 1200; // ms after a page view hit: lets the new page render
 async function store(d, kind, capture_id, session_id, settings) {
   const tab_id = await ensureTab(session_id, d.tabId, d.timeStamp);
   const masked = maskRequest({ url: d.url, body: readBody(d.requestBody) }, settings.masking?.rules);
@@ -129,7 +130,12 @@ async function store(d, kind, capture_id, session_id, settings) {
     t.objectStore('sessions').put(s);
     return true;
   });
-  if (added) notify(session_id);
+  if (added) {
+    notify(session_id);
+    if (settings.screenshots && d.tabId >= 0 && events.some((e) => e.hit_type === 'page_view')) {
+      setTimeout(() => { chrome.tabs.get(d.tabId).then((tab) => screenshot(tab, capture_id)).catch(() => { /* tab gone */ }); }, PAGE_SHOT_DELAY);
+    }
+  }
 }
 
 async function patchRequest(requestId, fn) {
@@ -268,6 +274,9 @@ async function command(msg) {
       await updateSession(msg.session_id, (s) => { s.name = name; });
       return {};
     }
+    case 'clear':
+      await clearSessionData(msg.session_id);
+      return {};
     case 'delete-all':
       if (sid) throw new Error('Stop the recording before deleting all recordings.');
       await deleteAllSessions();
@@ -283,17 +292,94 @@ async function command(msg) {
 
 // Screenshots (T-013): content.js reports user interactions; capture the visible tab, at most one per 600 ms.
 let lastShot = 0;
-async function screenshot(tab) {
+// captureVisibleTab allows about two calls per second; calls are queued with a gap so page-view and click shots never hit the quota.
+let captureChain = Promise.resolve();
+let lastCapture = 0;
+function captureTab(windowId) {
+  const next = captureChain.then(async () => {
+    const wait = lastCapture + 600 - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    lastCapture = Date.now();
+    return chrome.tabs.captureVisibleTab(windowId, { format: 'jpeg', quality: 55 });
+  });
+  captureChain = next.catch(() => {});
+  return next;
+}
+// Interaction shots show the page as it was at the click, before it reacts. A page view therefore gets its own shot a moment after the hit
+// (forCapture = the hit's capture_id), so it shows the new page and not the previous one.
+async function screenshot(tab, forCapture = null, pos = null) {
   const { state, settings } = await load();
-  if (state.status !== 'recording' || !settings.screenshots || !tab?.active || Date.now() - lastShot < 600) return;
-  lastShot = Date.now();
+  if (state.status !== 'recording' || !settings.screenshots || !tab?.active) return;
+  if (!forCapture) {
+    if (Date.now() - lastShot < 600) return;
+    lastShot = Date.now();
+  }
   const ts = Date.now();
-  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 55 });
+  const ok = (v) => Number.isFinite(v) && v >= 0 && v <= 1;
+  const click = pos && ok(pos.x) && ok(pos.y) ? { x: pos.x, y: pos.y } : null; // where the user clicked, as viewport fractions
+  const dataUrl = await captureTab(tab.windowId);
   const blob = await (await fetch(dataUrl)).blob();
   const sid = state.active_session_id;
   await serial(async () => {
     const tab_id = await ensureTab(sid, tab.id, ts);
-    await run(['screenshots'], 'readwrite', (t) => { t.objectStore('screenshots').add({ shot_id: crypto.randomUUID(), session_id: sid, tab_id, timestamp: ts, image: blob }); });
+    await run(['screenshots'], 'readwrite', (t) => { t.objectStore('screenshots').add({ shot_id: crypto.randomUUID(), session_id: sid, tab_id, timestamp: ts, image: blob, for_capture: forCapture, click }); });
+  });
+  notify(sid);
+}
+
+// Adobe Launch debug messages relayed by the content script; stored with the recording while Launch debug is on.
+async function launchLog(tab, msgs) {
+  const { state, settings } = await load();
+  if (state.status !== 'recording' || !settings.launch_debug || !Array.isArray(msgs) || !tab) return;
+  const sid = state.active_session_id;
+  const rows = msgs.slice(0, 100).filter((m) => Number.isFinite(m?.ts) && typeof m.text === 'string')
+    .map((m) => ({ ts: m.ts, level: ['log', 'info', 'debug', 'warn', 'error'].includes(m.level) ? m.level : 'log', text: m.text.slice(0, 2000) }));
+  if (!rows.length) return;
+  await serial(async () => {
+    const tab_id = await ensureTab(sid, tab.id, rows[0].ts);
+    await run(['logs'], 'readwrite', (t) => { for (const m of rows) t.objectStore('logs').add({ log_id: crypto.randomUUID(), session_id: sid, tab_id, timestamp: m.ts, level: m.level, text: m.text }); });
+  });
+  notify(sid);
+}
+
+// Slice of the readable (non-minified) library that defines the rule called `name`; '' when it cannot be located reliably.
+function ruleBlock(src, name) {
+  const m = new RegExp(`["']name["']\\s*:\\s*${JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).exec(src);
+  if (!m) return '';
+  const start = src.lastIndexOf('{', m.index);
+  if (start < 0) return '';
+  let depth = 0, q = '';
+  for (let i = start; i < Math.min(src.length, start + 60000); i++) {
+    const c = src[i];
+    if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+    if (c === '"' || c === "'" || c === '`') q = c;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return src.slice(start, i + 1);
+  }
+  return '';
+}
+
+// Container read from the page (rules, data elements); the readable library is fetched by replacing ".min.js" so rule code is not minified.
+async function launchInventory(tab, inv) {
+  const { state, settings } = await load();
+  if (state.status !== 'recording' || !settings.launch_debug || !Array.isArray(inv?.rules) || !tab) return;
+  const sid = state.active_session_id;
+  const lib = typeof inv.lib === 'string' && /^https:\/\//.test(inv.lib) ? inv.lib : '';
+  let src = '';
+  if (lib) { try { const r = await fetch(lib.replace(/\.min\.js(?=$|\?)/, '.js')); if (r.ok) src = await r.text(); } catch { /* fall back to runtime code */ } }
+  const code = (list) => list.map((x) => (typeof x?.settings?.source === 'string' ? x.settings.source : '')).filter(Boolean).join('\n\n');
+  const rules = inv.rules.slice(0, 2000).map((r) => ({
+    name: String(r.name ?? '').slice(0, 300),
+    block: src ? ruleBlock(src, String(r.name)).slice(0, 60000) : '',
+    code: code(r.actions ?? []).slice(0, 30000),
+    conditions: (r.conditions ?? []).map((c) => String(c?.modulePath ?? '').split('/').pop()).slice(0, 20),
+    events: (r.events ?? []).map((c) => String(c?.modulePath ?? '').split('/').pop()).slice(0, 20),
+  }));
+  const dataElements = (inv.dataElements ?? []).slice(0, 2000).map((d) => ({ name: String(d.name).slice(0, 300), code: typeof d.settings?.source === 'string' ? d.settings.source.slice(0, 30000) : '', module: String(d.modulePath ?? '').split('/').pop() }));
+  const ts = Date.now();
+  await serial(async () => {
+    const tab_id = await ensureTab(sid, tab.id, ts);
+    await run(['logs'], 'readwrite', (t) => { t.objectStore('logs').add({ log_id: crypto.randomUUID(), session_id: sid, tab_id, timestamp: ts, kind: 'container', lib, readable: !!src, rules, dataElements }); });
   });
   notify(sid);
 }
@@ -302,7 +388,9 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return false;
   // Messages from web pages' content scripts may only report interactions, never run commands.
   if (sender.tab) {
-    if (msg?.type === 'interaction') screenshot(sender.tab).catch((e) => console.error('[aajr] screenshot', e?.message));
+    if (msg?.type === 'launch-log') launchLog(sender.tab, msg.msgs).catch((e) => console.error('[aajr] launch-log', e?.message));
+    if (msg?.type === 'launch-inventory') launchInventory(sender.tab, msg.inv).catch((e) => console.error('[aajr] launch-inventory', e?.message));
+    if (msg?.type === 'interaction') screenshot(sender.tab, null, msg.pos).catch((e) => console.error('[aajr] screenshot', e?.message));
     return false;
   }
   if (!msg?.cmd) return false;
@@ -313,7 +401,10 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   return true;
 });
 
-chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch((e) => console.error('[aajr] sidePanel', e?.message));
+// Chrome: side panel opens on toolbar click. Firefox has no sidePanel API; it toggles its sidebar instead.
+const sidePanel = chrome.sidePanel;
+if (sidePanel) sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch((e) => console.error('[aajr] sidePanel', e?.message));
+else if (globalThis.browser?.sidebarAction) chrome.action.onClicked.addListener(() => { browser.sidebarAction.toggle(); });
 
 // Worker start marker: shows restarts as coverage gaps in the Journey (architecture.md §6.6).
 load().then(({ state }) => {

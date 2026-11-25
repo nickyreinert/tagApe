@@ -13,3 +13,5 @@
 - Prefer standard-library features; justify external dependencies. Do not invent cryptography or authentication.
 
 Run `just check` before reporting completion.
+
+For Live-view regressions, run `node scripts/check-live.mjs` and open its printed localhost URL in a browser. The page reports pass/fail in `window.liveCheck` and on screen. It exercises the real UI, IndexedDB and worker command/capture handlers with local Chrome API doubles, including clear during recording, collapse/expand in every layout, favorites, pinned history and toast layering. It uses only an isolated localhost origin; it does not access installed-extension recordings or send tracking requests. Stop the fixture server with Ctrl+C.

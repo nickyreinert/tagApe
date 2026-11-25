@@ -1,10 +1,10 @@
 // IndexedDB access shared by the service worker (only writer of recording data) and the side panel (reader).
 // Layout: docs/spec/data-model.md §2.
 const DB_NAME = 'aajr';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 // chrome.storage.local `settings` defaults (data-model.md §4.8).
-export const DEFAULT_SETTINGS = { schema_version: 1, detection: { custom_patterns: [] }, masking: { rules: [] }, retain_raw: true, active_filter_profile_id: null, active_funnel_id: null, pinned: [], favorites: [], title_field: null, screenshots: false };
-export const SESSION_STORES = ['tabs', 'navigations', 'requests', 'events', 'screenshots'];
+export const DEFAULT_SETTINGS = { schema_version: 1, detection: { custom_patterns: [] }, masking: { rules: [] }, retain_raw: true, active_filter_profile_id: null, active_funnel_id: null, pinned: [], favorites: [], hidden: [], title_field: null, screenshots: false, launch_debug: false, launch_window_ms: 1000 };
+export const SESSION_STORES = ['tabs', 'navigations', 'requests', 'events', 'screenshots', 'logs'];
 
 let dbp = null;
 export function openDb() {
@@ -35,6 +35,8 @@ export function openDb() {
         const shots = db.createObjectStore('screenshots', { keyPath: 'shot_id' });
         shots.createIndex('session_id', 'session_id');
       }
+      // v3: Adobe Launch debug messages captured from the page console.
+      if (ev.oldVersion < 3) db.createObjectStore('logs', { keyPath: 'log_id' }).createIndex('session_id', 'session_id');
       r.transaction.objectStore('meta').put({ key: 'schema_version', value: DB_VERSION });
     };
     r.onsuccess = () => {
@@ -82,6 +84,20 @@ export function deleteSession(id) {
       const store = t.objectStore(name);
       for (const key of await req(store.index('session_id').getAllKeys(id))) store.delete(key);
     }
+  });
+}
+// Removes a session's hits, requests, navigations, tabs and screenshots; the session itself stays and keeps recording.
+export function clearSessionData(id) {
+  if (typeof id !== 'string' || !id) throw new Error('Choose a recording before deleting its hits.');
+  return run(['sessions', ...SESSION_STORES], 'readwrite', async (t) => {
+    const s = await req(t.objectStore('sessions').get(id));
+    if (!s) throw new Error('Recording not found. Reopen the recording and try again.');
+    for (const name of SESSION_STORES) {
+      const store = t.objectStore(name);
+      for (const key of await req(store.index('session_id').getAllKeys(id))) store.delete(key);
+    }
+    Object.assign(s.counters, { requests: 0, events: 0, parse_partial: 0, parse_failed: 0 });
+    t.objectStore('sessions').put(s);
   });
 }
 export const countBySession = (store, id) => run([store], 'readonly', (t) => req(t.objectStore(store).index('session_id').count(id)));

@@ -28,6 +28,7 @@ Settings ── FilterProfile[] ── FunnelDefinition[]      (global, not per 
 | `requests` | IndexedDB | `capture_id` | `session_id`, `dedup_key` (unique) |
 | `events` | IndexedDB | `event_id` | `session_id`, `[session_id, timestamp]`, `capture_id` |
 | `screenshots` | IndexedDB (v2) | `shot_id` | `session_id`; `{session_id, tab_id, timestamp, image: Blob (JPEG)}`, taken on user interaction when enabled (T-013) |
+| `logs` | IndexedDB (v3) | `log_id` | `session_id`; `{session_id, tab_id, timestamp, level, text}`, Adobe Launch debug console messages while "Launch debug" is on. Settings: `launch_debug`, `launch_window_ms` (attribution window to the nearest hit of the same tab; others show as "Launch log" items) |
 | `meta` | IndexedDB | `key` | schema version |
 | `recordingState`, `settings`, `filterProfiles`, `funnels` | `chrome.storage.local` | fixed keys | - |
 

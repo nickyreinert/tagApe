@@ -139,6 +139,7 @@ Normalization rules and field mapping are in [data-model.md §5](data-model.md#5
 | `sidePanel` | persistent UI |
 | `storage`, `unlimitedStorage` | settings and recording storage |
 | content script `content.js` (all sites, via host permission) | reports clicks/key presses only while recording with Screenshot on; the worker then calls `tabs.captureVisibleTab` (max ~1 per 600 ms). Reads no page content |
+| content script `launch-main.js` (world MAIN) | only active while the "Launch debug" option is on: calls `_satellite.setDebug` and relays Adobe Launch console messages (via `content.js`) to the worker, which stores them with the recording while it runs. Reads no other page content |
 | `scripting`, `debugger` | **not requested** until an optional method is approved |
 
 

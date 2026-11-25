@@ -25,7 +25,7 @@ const fmtTime = (ms) => timeFmt.format(ms);
 const fmtShort = (ms) => fmtTime(ms).slice(0, 8);
 function fmtDur(ms) {
   const a = Math.abs(ms), sign = ms < 0 ? '−' : '+';
-  if (a < 1000) return `${sign}${Math.round(a)} ms`;
+  if (a < 1000) return `${sign}<1 s`;
   if (a < 60000) return `${sign}${(a / 1000).toFixed(1)} s`;
   return `${sign}${Math.floor(a / 60000)} min ${Math.round((a % 60000) / 1000)} s`;
 }
@@ -48,10 +48,24 @@ const S = {
   settings: structuredClone(DEFAULT_SETTINGS), profiles: [],
   sessions: [], viewedId: lsGet('aajr.viewed'), session: null, events: [], tabs: new Map(), requests: new Map(), navs: [],
   view: lsGet('aajr.view') ?? 'live', settingsOpen: false,
-  onlyMatching: true, search: '', warningsOnly: false, pageHost: '', server: '', callType: '', journeyFocus: '', cleared: new Map(), journeyGroup: 'merged',
+  onlyMatching: true, search: '', warningsOnly: false, pageHost: '', server: '', callType: '', journeyFocus: '', journeyGroup: 'merged', collapseNonPage: false,
   editingProfile: null, expanded: null, openGroups: new Set(JSON.parse(lsGet('aajr.groups') ?? '["overview","events","variables"]')),
   autoScroll: true, renaming: null,
 };
+// Column layout (one column per hit, left to right): default in the DevTools tab (?layout=horizontal), switchable per surface.
+const LAYOUT_CTX = new URLSearchParams(location.search).get('layout') ?? 'panel';
+S.showDelta = lsGet('aajr.delta') === '1';
+S.revealed = new Set(); // kinds whose hidden variables are currently shown in the expanded lists
+S.openGroupsH = new Set(JSON.parse(lsGet('aajr.groupsH') ?? '[]'));
+const layoutPref = lsGet('aajr.layout.' + LAYOUT_CTX);
+S.layout = ['rows', 'columns', 'matrix'].includes(layoutPref) ? layoutPref : LAYOUT_CTX === 'horizontal' ? 'columns' : 'rows';
+S.horizontal = S.layout !== 'rows'; // columns and matrix both lay hits out left to right
+S.matrix = S.layout === 'matrix';
+S.baseline = null; // compare matrix: event_id of the baseline hit
+S.cmpMode = 'all'; // matrix: 'all' rows | 'changes' (rows with any change) | 'actual' (rows with a changed value; not set is no change)
+S.navRows = lsGet('aajr.navrows') !== '0'; // page load / SPA route rows and separators
+S.tabLabels = lsGet('aajr.tablabels') !== '0'; // column layout: tab names as vertical text on the separators
+S.splitLevels = lsGet('aajr.split') === '1'; // matrix: variables only page views set on top
 const NO_TAB = { badge: 'BG', title: 'No tab (background request)' };
 const tabOf = (e) => S.tabs.get(e.tab_id) ?? NO_TAB;
 const profile = () => S.profiles.find((p) => p.profile_id === S.settings.active_filter_profile_id) ?? null;
@@ -75,11 +89,11 @@ const nameTag = (kind, name) => { const n = nameOf(kind, name); return n ? h('sp
 const saveSettings = (patch) => { Object.assign(S.settings, patch); return chrome.storage.local.set({ settings: S.settings }); };
 
 // Live view state survives panel reloads and browser restarts (T-017); per-viewer convenience, so localStorage.
-const VIEW_KEYS = ['onlyMatching', 'search', 'warningsOnly', 'pageHost', 'server', 'callType', 'journeyFocus', 'journeyGroup'];
+const VIEW_KEYS = ['onlyMatching', 'search', 'warningsOnly', 'pageHost', 'server', 'callType', 'journeyFocus', 'journeyGroup', 'collapseNonPage'];
 function saveViewState() {
   lsSet('aajr.viewState', JSON.stringify({
     ...Object.fromEntries(VIEW_KEYS.map((k) => [k, S[k]])),
-    cleared: [...S.cleared], collapsed: [...(S.collapsed ?? [])], openPins: [...(S.openPins ?? [])],
+    collapsed: [...(S.collapsed ?? [])], openRuns: [...(S.openRuns ?? [])],
   }));
 }
 function loadViewState() {
@@ -87,9 +101,8 @@ function loadViewState() {
   try { v = JSON.parse(lsGet('aajr.viewState') ?? 'null'); } catch { v = null; }
   if (!v || typeof v !== 'object') return false;
   for (const k of VIEW_KEYS) if (typeof v[k] === typeof S[k]) S[k] = v[k];
-  if (Array.isArray(v.cleared)) S.cleared = new Map(v.cleared.filter((x) => Array.isArray(x) && x.length === 2));
   if (Array.isArray(v.collapsed)) S.collapsed = new Set(v.collapsed);
-  if (Array.isArray(v.openPins)) S.openPins = new Set(v.openPins);
+  if (Array.isArray(v.openRuns)) S.openRuns = new Set(v.openRuns);
   return true;
 }
 
@@ -100,43 +113,59 @@ async function loadSessions() {
 }
 
 async function sessionData(id) {
-  const [events, tabs, requests, navs, shots] = await Promise.all(['events', 'tabs', 'requests', 'navigations', 'screenshots'].map((st) => bySession(st, id)));
+  const [events, tabs, requests, navs, shots, logs] = await Promise.all(['events', 'tabs', 'requests', 'navigations', 'screenshots', 'logs'].map((st) => bySession(st, id)));
   shots.sort((a, b) => a.timestamp - b.timestamp);
+  logs.sort((a, b) => a.timestamp - b.timestamp);
   events.sort((a, b) => a.timestamp - b.timestamp || a.seq - b.seq);
   tabs.sort((a, b) => a.created_at - b.created_at);
   let n = 0;
   const tabMap = new Map(tabs.map((t) => [t.tab_id, t.browser_tab_id < 0 ? { ...t, ...NO_TAB } : { ...t, badge: `T${++n}`, title: t.title ?? t.current_url ?? `Tab ${t.browser_tab_id}` }]));
   navs.sort((a, b) => a.started_at - b.started_at);
-  return { events, tabs: tabMap, requests: new Map(requests.map((r) => [r.capture_id, r])), navs, shots };
+  return { events, tabs: tabMap, requests: new Map(requests.map((r) => [r.capture_id, r])), navs, shots, logs };
 }
 
 // ---------- screenshots (T-013) ----------
+let modKey = false;
+addEventListener('keydown', (ev) => { if (ev.key === 'Meta' || ev.key === 'Control') modKey = true; });
+addEventListener('keyup', (ev) => { if (ev.key === 'Meta' || ev.key === 'Control') modKey = false; });
+addEventListener('blur', () => { modKey = false; });
 const shotUrls = new Map();
 const shotUrl = (shot) => { if (!shotUrls.has(shot.shot_id)) shotUrls.set(shot.shot_id, URL.createObjectURL(shot.image)); return shotUrls.get(shot.shot_id); };
-// Latest screenshot of the same tab taken at or before the hit.
+// Latest screenshot of the same tab taken at or before the hit (a click's shot is taken before the page reacts).
 function shotFor(e) {
+  // A page view has its own shot, taken after the hit; older recordings fall back to the latest earlier shot.
+  const own = e.hit_type === 'page_view' ? (S.shots ?? []).find((x) => x.for_capture === e.capture_id) : null;
+  if (own) return own;
   let found = null;
   for (const x of S.shots ?? []) { if (x.timestamp > e.timestamp) break; if (x.tab_id === e.tab_id) found = x; }
   return found;
 }
+// Bright ring at the click position, only on click hits (a page view may fall back to an earlier click's shot).
+function clickMark(shot, e) {
+  if (!shot.click || !e.hit_type.startsWith('link')) return null;
+  const m = h('span', { class: 'click-mark', role: 'img', 'aria-label': 'Click position' });
+  m.style.left = `${shot.click.x * 100}%`;
+  m.style.top = `${shot.click.y * 100}%`;
+  return m;
+}
 function shotCell(e) {
   const shot = shotFor(e);
-  if (!shot) return h('div', { class: 'shot' });
+  if (!shot) return h('div', { class: 'shot empty' });
   const img = h('img', { src: shotUrl(shot), alt: `Screenshot ${fmtShort(shot.timestamp)}`, loading: 'lazy' });
   img.addEventListener('mouseenter', () => {
     const p = $('#shot-preview');
-    p.replaceChildren(h('img', { src: img.src, alt: '' }), h('span', { class: 'muted' }, `Screenshot ${fmtTime(shot.timestamp)}`));
+    p.replaceChildren(h('div', { class: 'shot-big' }, h('img', { src: img.src, alt: '' }), clickMark(shot, e)), h('span', { class: 'muted' }, `Screenshot ${fmtShort(shot.timestamp)}`));
     p.hidden = false;
     const r = img.getBoundingClientRect();
     p.style.top = `${Math.max(4, Math.min(r.top, innerHeight - p.offsetHeight - 4))}px`;
   });
   img.addEventListener('mouseleave', () => { $('#shot-preview').hidden = true; });
-  return h('div', { class: 'shot' }, img);
+  return h('div', { class: 'shot' }, img, clickMark(shot, e));
 }
 
 async function loadViewed() {
   S.session = S.sessions.find((s) => s.session_id === S.viewedId) ?? null;
-  if (!S.session) { Object.assign(S, { events: [], tabs: new Map(), requests: new Map(), navs: [], shots: [] }); return; }
+  if (!S.session) { Object.assign(S, { events: [], tabs: new Map(), requests: new Map(), navs: [], shots: [], logs: [] }); return; }
   Object.assign(S, await sessionData(S.viewedId));
   // Object URLs for screenshot Blobs are cached by shot id and released when they are no longer loaded.
   const ids = new Set(S.shots.map((x) => x.shot_id));
@@ -147,6 +176,7 @@ async function viewSession(id, view) {
   S.viewedId = id;
   lsSet('aajr.viewed', id);
   Object.assign(S, { expanded: null, warningsOnly: false, autoScroll: true });
+  setBaseline(null);
   await loadViewed();
   if (view) setView(view); else renderAll();
 }
@@ -158,30 +188,24 @@ function renderHeader() {
   const active = activeSession();
   const status = S.rec.status ?? 'none';
   const st = { recording: ['● Recording', 'recording'], paused: ['❚❚ Paused', ''], none: ['○ Not recording', ''] }[status];
-  const elapsed = h('span', { class: 'mono muted' });
-  const updateElapsed = () => { elapsed.textContent = active ? clock(Date.now() - active.started_at) : ''; };
-  updateElapsed();
-  clearInterval(tick);
-  if (active) tick = setInterval(updateElapsed, 1000);
-
-  const btns = [];
+  const iconBtn = (name, label, onclick, extra = {}) => h('button', { type: 'button', 'aria-label': label, title: label, onclick, ...extra }, icon(name));
+  const btns = [], jbtns = [];
   if (status === 'none') btns.push(h('button', { type: 'button', class: 'primary', onclick: startRecording }, 'Start recording'));
-  if (status === 'recording') btns.push(h('button', { type: 'button', onclick: () => command({ cmd: 'pause' }) }, 'Pause'));
-  if (status === 'paused') btns.push(h('button', { type: 'button', onclick: () => command({ cmd: 'resume' }) }, 'Resume'));
-  if (status !== 'none') btns.push(h('button', { type: 'button', onclick: () => command({ cmd: 'stop' }, 'Recording stopped. Data is kept in Sessions.') }, 'Stop'));
-  if (status !== 'none') btns.push(h('button', { type: 'button', title: 'Stop this recording and start a new one', onclick: startRecording }, 'New'));
+  if (status === 'recording') btns.push(iconBtn('pause', 'Pause', () => command({ cmd: 'pause' })));
+  if (status === 'paused') btns.push(iconBtn('play', 'Resume', () => command({ cmd: 'resume' })));
+  if (status !== 'none') btns.push(iconBtn('stop', 'Stop', () => command({ cmd: 'stop' }, 'Recording stopped. Data is kept in Sessions.')));
+  if (status !== 'none') btns.push(iconBtn('plus', 'New: stop this recording and start a new one', startRecording));
   if (status !== 'none') {
     const open = active?.journeys?.at(-1)?.to === null ? active.journeys.at(-1) : null;
-    btns.push(h('button', { type: 'button', class: open ? 'journey-on' : '', 'aria-pressed': String(!!open),
-      title: open ? `End ${open.name}; recording continues` : 'Mark the start of a journey; recording continues',
-      onclick: () => command({ cmd: 'journey' }, open ? `${open.name} ended.` : 'Journey started.') },
-    icon('flag'), open ? ` End ${open.name}` : ' Journey'));
-    if (open) btns.push(h('button', { type: 'button', 'aria-label': `Rename ${open.name}`, title: 'Rename journey', onclick: (ev) => renameJourney(ev.currentTarget, active.session_id, open) }, icon('edit')));
+    const label = open ? `End ${open.name}; recording continues` : 'Journey: mark the start of a journey; recording continues';
+    jbtns.push(h('button', { type: 'button', class: open ? 'journey-on' : '', 'aria-pressed': String(!!open), 'aria-label': label, title: label,
+      onclick: () => command({ cmd: 'journey' }, open ? `${open.name} ended.` : 'Journey started.') }, icon('flag'), open ? ` End ${open.name}` : null));
+    if (open) jbtns.push(iconBtn('edit', `Rename ${open.name}`, (ev) => renameJourney(ev.currentTarget, active.session_id, open)));
   }
-  const w = warnings();
-  const counts = S.session ? h('span', { class: 'counts' },
-    h('span', {}, `${S.events.length} hits · ${S.tabs.size} tabs`),
-    w ? h('button', { type: 'button', class: 'warnbtn', 'aria-pressed': String(S.warningsOnly), title: 'Show only hits with decoding warnings', onclick: () => { S.warningsOnly = !S.warningsOnly; setView('live'); } }, icon('warn'), ` ${w}`) : null) : null;
+  const actions = S.session ? h('span', { class: 'rec-btns' },
+    iconBtn('filter-off', 'Clear all filters', clearFilters, { id: 'clear-filters', class: 'clear-filters', disabled: !isFiltered() }),
+    iconBtn('trash', 'Delete all hits of this recording (cannot be undone)', clearHits, { disabled: !S.events.length }),
+    iconBtn('download', 'Export an HTML report of the shown hits (current filters and journey focus)', exportReport, { disabled: !S.events.length })) : null;
 
   const viewing = S.session && !isActiveView()
     ? h('div', { class: 'viewing' }, `Viewing: ${S.session.name} (${S.session.status}) `,
@@ -195,20 +219,93 @@ function renderHeader() {
   if (hl?.capture_errors) banners.push({ text: 'Capture error: some requests may be missing. Details in the extension console.', action: null });
   if (status !== 'none' && !S.permission) banners.push({ text: 'All-sites access was removed: nothing is captured. Recording needs access to all sites, because tracking servers can be on any domain.', action: ['Grant access', requestPermission] });
 
-  hdr.replaceChildren(
-    h('div', { class: 'status-line' },
-      h('span', { class: 'status ' + st[1], role: 'status' }, st[0]),
-      h('span', { class: 'session-name', title: active?.name ?? '' }, active?.name ?? ''),
-      elapsed),
-    h('div', { class: 'controls' }, btns,
+  // Recording controls live at the top of the Live tab; banners show on every tab.
+  const live = S.view === 'live' && !S.settingsOpen;
+  hdr.replaceChildren(...[
+    live && h('div', { class: 'controls' },
+      h('span', { class: 'rec-btns' }, btns),
+      jbtns.length ? h('span', { class: 'rec-btns' }, jbtns) : null,
+      h('span', { class: 'seg-btns', role: 'group', 'aria-label': 'Layout' }, [['rows', 'layout-rows', 'One row per hit'], ['columns', 'layout-columns', 'One column per hit, left to right'], ['matrix', 'layout-matrix', 'Compare: variables as rows, hits as columns']]
+        .map(([l, ic, title]) => h('button', { type: 'button', 'aria-label': title, 'aria-pressed': String(S.layout === l), title, onclick: () => setLayout(l) }, icon(ic)))),
+      actions,
+      iconBtn('gear', 'Settings and sessions', () => { S.settingsOpen = true; S.editingProfile = null; renderAll(); }, { class: 'gear-btn' })),
+    live && sect('opts', 'Options', h('div', { class: 'checks' },
+      h('label', { title: 'Show the time since the previous hit' }, h('input', { type: 'checkbox', checked: S.showDelta, onchange: (e) => { S.showDelta = e.target.checked; lsSet('aajr.delta', S.showDelta ? '1' : null); renderLiveList(); } }), ' Durations'),
       h('label', { title: 'Screenshot the tab on every click or key press while recording' },
         h('input', { type: 'checkbox', checked: !!S.settings.screenshots, onchange: (e) => saveSettings({ screenshots: e.target.checked }) }), ' Screenshot'),
-      counts),
-    viewing ?? '',
+      h('label', { title: 'Switch Adobe Launch debug mode on in the page and show its messages with each hit (window and details: Settings > Adobe Launch)' },
+        h('input', { type: 'checkbox', checked: !!S.settings.launch_debug, onchange: (e) => saveSettings({ launch_debug: e.target.checked }).then(rerenderView) }), ' Launch debug'),
+      h('details', { class: 'sub', open: true }, h('summary', {}, 'Show in hit details:'),
+        h('div', { class: 'checks grid' },
+          h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('overview') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('overview'), 1) : h.includes('overview') || h.push('overview'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Overview'),
+          h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('events') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('events'), 1) : h.includes('events') || h.push('events'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Events'),
+          h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('variables') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('variables'), 1) : h.includes('variables') || h.push('variables'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Variables'),
+          h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('products') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('products'), 1) : h.includes('products') || h.push('products'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Products'),
+          h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('ids') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('ids'), 1) : h.includes('ids') || h.push('ids'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Visitor IDs'),
+          h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('xdm') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('xdm'), 1) : h.includes('xdm') || h.push('xdm'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' XDM'),
+          h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('raw') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('raw'), 1) : h.includes('raw') || h.push('raw'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Raw request'))),
+      h('label', { title: 'Show the page load and SPA route rows between hits' }, h('input', { type: 'checkbox', checked: S.navRows, onchange: (e) => { S.navRows = e.target.checked; lsSet('aajr.navrows', S.navRows ? null : '0'); renderLiveList(); } }), ' Navigation rows'),
+      S.horizontal && !S.matrix ? h('label', { title: 'Show the tab name on the separator between tabs; off leaves a thick line' }, h('input', { type: 'checkbox', checked: S.tabLabels, onchange: (e) => { S.tabLabels = e.target.checked; lsSet('aajr.tablabels', S.tabLabels ? null : '0'); renderLiveList(); } }), ' Tab labels') : null,
+      h('label', {}, h('input', { type: 'checkbox', checked: S.collapseNonPage, onchange: (e) => { S.collapseNonPage = e.target.checked; renderLiveList(); } }), ' Collapse Non-Page View Events')),
+      S.horizontal && S.matrix ? mxOptions() : null),
+    live && viewing,
     ...banners.map((b) => h('div', { class: 'banner error', role: 'alert' }, h('span', {}, b.text),
-      b.action ? h('div', { class: 'actions' }, h('button', { type: 'button', onclick: b.action[1] }, b.action[0])) : null)));
+      b.action ? h('div', { class: 'actions' }, h('button', { type: 'button', onclick: b.action[1] }, b.action[0])) : null)),
+  ].filter(Boolean));
+  renderFooter();
 }
 
+// Footer: hit counts above the recording status.
+function renderFooter() {
+  const ftr = $('#ftr');
+  const live = S.view === 'live' && !S.settingsOpen;
+  if (!live) { ftr.replaceChildren(); return; }
+  const status = S.rec.status ?? 'none';
+  const st = { recording: ['● Recording', 'recording'], paused: ['❚❚ Paused', ''], none: ['○ Not recording', ''] }[status];
+  const total = S.events.length, w = warnings();
+  const count = S.shown?.filtered ? `${S.shown.n}/${total}` : `${total} hits`;
+  ftr.replaceChildren(
+    S.session ? h('div', { class: 'counts' }, h('span', {}, `${count} · ${S.tabs.size} tabs`),
+      w ? h('button', { type: 'button', class: 'warnbtn', 'aria-pressed': String(S.warningsOnly), title: 'Show only hits with decoding warnings', onclick: () => { S.warningsOnly = !S.warningsOnly; setView('live'); } }, icon('warn'), ` ${w}`) : null) : null,
+    h('div', { class: 'status ' + st[1], role: 'status' }, st[0]));
+}
+const isFiltered = () => !!(profile() || S.search || S.warningsOnly || S.pageHost || S.server || S.callType || S.journeyFocus);
+
+const MX_MODES = [['all', 'All rows', 'Show every variable'], ['changes', 'All changes', 'Only variables that differ from the baseline; not set counts as a difference'], ['actual', 'Actual changes', 'Only variables whose value differs from the baseline; hits that do not set it are ignored']];
+// Compare options live in the left column; matrixView refreshes them with the baseline state.
+function mxOptions() {
+  const { base = false, changed = 0 } = S.mxState ?? {};
+  return h('div', { class: 'mx-opts', id: 'mx-opts' },
+    h('span', { class: 'mx-modes', id: 'mx-modes', role: 'radiogroup', 'aria-label': 'Show', hidden: !base }, MX_MODES.map(([v, l, title]) => h('label', { title },
+      h('input', { type: 'radio', name: 'cmp-mode', value: v, checked: S.cmpMode === v, onchange: () => { S.cmpMode = v; renderLiveList(); } }), ` ${l}`))),
+    h('label', { title: 'Variables that only page views set on top, the ones clicks set below' },
+      h('input', { type: 'checkbox', checked: S.splitLevels, onchange: (ev) => { S.splitLevels = ev.target.checked; lsSet('aajr.split', S.splitLevels ? '1' : null); renderLiveList(); } }), ' Page level on top'),
+    h('span', { class: 'muted', id: 'mx-info' }, base ? `${changed} changed` : ''));
+}
+function refreshMxOptions() {
+  const { base, changed } = S.mxState;
+  for (const r of document.querySelectorAll('#mx-opts input[name="cmp-mode"]')) r.checked = r.value === S.cmpMode;
+  const modes = $('#mx-modes');
+  if (modes) modes.hidden = !base;
+  const info = $('#mx-info');
+  if (info) info.textContent = base ? `${changed} changed` : '';
+}
+
+// Collapsible block of the control area; the state is remembered per block.
+function sect(id, title, ...kids) {
+  const d = h('details', { class: 'sect', id: 'sect-' + id, open: lsGet('aajr.sect.' + id) !== '0' }, h('summary', {}, title), ...kids);
+  d.addEventListener('toggle', () => lsSet('aajr.sect.' + id, d.open ? null : '0'));
+  return d;
+}
+function setLayout(l) {
+  S.layout = l;
+  S.horizontal = l !== 'rows';
+  S.matrix = l === 'matrix';
+  lsSet('aajr.layout.' + LAYOUT_CTX, l);
+  S.autoScroll = true;
+  renderHeader();
+  renderLive();
+}
 async function requestPermission() {
   try { S.permission = await chrome.permissions.request({ origins: ['<all_urls>'] }); } catch (e) { console.error('[aajr] permission', e?.message); S.permission = false; }
   renderHeader();
@@ -246,16 +343,23 @@ function setView(v) {
   S.settingsOpen = false;
   renderAll();
 }
+// Quick jump: only outside the live view; the live view reaches it through the gear button.
+const JUMPS = [['Detection', 'set-detection'], ['Privacy', 'set-privacy'], ['Permissions', 'set-permissions'], ['Filter profiles', 'set-profiles'], ['Adobe Launch', 'set-launch'], ['Adobe names', 'set-names'], ['Recordings', 'set-recordings'], ['Import / export', 'set-io']];
 function renderTabs() {
-  for (const t of $('#tabs').querySelectorAll('[role="tab"]')) {
-    const on = !S.settingsOpen && t.dataset.view === S.view;
-    t.setAttribute('aria-selected', String(on));
-    t.tabIndex = on || (S.settingsOpen && t.dataset.view === 'live') ? 0 : -1;
-  }
-  $('#gear').setAttribute('aria-pressed', String(S.settingsOpen));
-  $('#views').setAttribute('aria-labelledby', S.settingsOpen ? 'gear' : 'tab-' + S.view);
+  const nav = $('#tabs');
+  if (S.view === 'live' && !S.settingsOpen) { nav.replaceChildren(); return; }
+  const btn = (label, on, onclick, extra = {}) => h('button', { type: 'button', class: 'qj', 'aria-current': on ? 'page' : null, onclick, ...extra }, label);
+  nav.replaceChildren(
+    btn('← Live', false, () => setView('live')),
+    btn('Sessions', !S.settingsOpen && S.view === 'sessions', () => setView('sessions')),
+    ...JUMPS.map(([label, id]) => btn(label, false, () => {
+      if (!S.settingsOpen) { S.settingsOpen = true; S.editingProfile = null; renderAll(); }
+      document.getElementById(id)?.scrollIntoView({ block: 'start' });
+    })));
 }
 function renderAll() {
+  $('#views').classList.remove('h');
+  $('#panel').classList.remove('aside');
   renderHeader();
   renderTabs();
   $('#views').scrollTop = 0;
@@ -280,11 +384,11 @@ function countChip(kind, prefix, obj, title) {
   const n = Object.keys(obj ?? {}).length;
   return n ? chip(kind, `${prefix} ${n}`, `${n} ${title}`) : null;
 }
-// Favorite columns: widths in percent, resizable by dragging the header separators; kept per viewer.
-let colW = (() => { try { const w = JSON.parse(lsGet('aajr.cols')); return Array.isArray(w) && w.length === 3 ? w : null; } catch { return null; } })() ?? [50, 20, 30];
+// Sub-row columns (events | dimensions): widths in percent, resizable by dragging the separator; kept per viewer.
+let colW = (() => { try { const w = JSON.parse(lsGet('aajr.cols')); return Array.isArray(w) && w.length === 2 ? w : null; } catch { return null; } })() ?? [30, 70];
 const applyColW = () => $('#views').style.setProperty('--cols', colW.map((w) => `minmax(0, ${w}fr)`).join(' '));
 applyColW();
-// Drag the left edge of a favorite column in any row; boundary b sits between column b-1 and b.
+// Drag the left edge of the dimensions column in any row; boundary b sits between column b-1 and b.
 function colResizer(b) {
   const handle = h('span', { class: 'col-resize', title: 'Drag to resize columns', 'aria-hidden': 'true' });
   handle.addEventListener('click', (ev) => ev.stopPropagation());
@@ -292,7 +396,7 @@ function colResizer(b) {
     down.preventDefault();
     down.stopPropagation();
     handle.setPointerCapture(down.pointerId);
-    const box = handle.closest('.row').getBoundingClientRect();
+    const box = handle.closest('.row-sub').getBoundingClientRect();
     const move = (ev) => {
       const left = colW.slice(0, b - 1).reduce((a, w) => a + w, 0);
       const pair = colW[b - 1] + colW[b];
@@ -336,37 +440,120 @@ function titleOf(e) {
   const label = i < 0 ? f : f.slice(i + 1);
   return v == null || v === '' ? { text: `(${label} not set)`, muted: true } : { text: String(v), label };
 }
+// Count pills open the matching detail group of their hit: events, variables (eVars, props, lists, hierarchies) or products.
+function groupPill(el, group, e, kind) {
+  el.dataset.group = group;
+  el.classList.add('pill-link');
+  el.setAttribute('aria-label', el.title);
+  el.removeAttribute('title'); // the hover list below replaces the native tooltip
+  el.addEventListener('mouseenter', () => { clearTimeout(tipT); tipT = setTimeout(() => showPillTip(el, e, kind), 120); });
+  el.addEventListener('mouseleave', hidePillTip);
+  return el;
+}
+// Hover list for a count pill: what the hit sets for that kind (all of it, hidden variables included).
+let tipT;
+function hidePillTip() { clearTimeout(tipT); const t = $('#pill-tip'); t.hidden = true; t.classList.remove('wide'); }
+const tipRows = (e, kind) => {
+  const val = (v) => { const t = String(plain(v) ?? ''); return t.length > 60 ? `${t.slice(0, 59)}…` : t; };
+  return kind === 'ev' ? e.events.map((x) => [x.name, x.value != null ? `value ${x.value}` : x.serial != null ? `serial ${x.serial}` : '✓'])
+    : kind === 'prod' ? e.products.map((p, i) => [null, [p.product ?? `(product ${i + 1})`, p.category, p.quantity != null ? `qty ${p.quantity}` : null, p.price != null ? `price ${p.price}` : null].filter((x) => x != null && x !== '').join(' · ')])
+    : Object.entries({ evar: e.evars, prop: e.props, list: e.list_vars, hier: e.hierarchies }[kind] ?? {}).sort(([a], [b]) => a.localeCompare(b, 'en', { numeric: true })).map(([k, v]) => [k, val(v)]);
+};
+const showPillTip = (anchor, e, kind) => showTipRows(anchor, kind, tipRows(e, kind));
+function showTipRows(anchor, kind, rows) {
+  if (!rows.length) return;
+  const max = 15;
+  const tip = $('#pill-tip');
+  tip.replaceChildren(...rows.slice(0, max).map(([name, v]) => h('div', { class: 'tip-row' + (name && isHidden(kind, name) ? ' muted' : '') }, name ? [chip(kind, name), nameTag(kind, name), ' '] : null, h('span', {}, v))),
+    rows.length > max ? h('div', { class: 'muted' }, `+${rows.length - max} more`) : null);
+  placeTip(anchor);
+}
+function placeTip(anchor) {
+  const tip = $('#pill-tip');
+  tip.hidden = false;
+  const r = anchor.getBoundingClientRect();
+  tip.style.left = `${Math.max(4, Math.min(r.left, innerWidth - tip.offsetWidth - 4))}px`;
+  tip.style.top = `${r.bottom + 4 + tip.offsetHeight > innerHeight ? Math.max(4, r.top - tip.offsetHeight - 4) : r.bottom + 4}px`;
+}
+// Classification separator of a set of values: the first candidate most of them contain (Adobe values often use | ; & or dots).
+const SEPS = ['|', ';', '&', '>', '.'];
+// URLs and numbers are never split.
+const noSplit = (v) => /^-?[\d.,\s]+$/.test(v) || /^[a-z][a-z0-9+.-]*:\/\//i.test(v) || /^www\./i.test(v) || /^[\w-]+(\.[\w-]+)+(:\d+)?[/?#]/.test(v);
+function sepOf(values) {
+  const vals = values.filter((v) => v != null && !noSplit(v));
+  return SEPS.find((c) => vals.some((v) => v.includes(c)) && vals.filter((v) => v.includes(c)).length * 2 >= vals.length) ?? null;
+}
+// Matrix cell hover: the value history (changes only) from the baseline on, or from the first hit without a baseline, split at the detected separator
+// so the sub values line up in columns; sub values that differ from the baseline are marked.
+function showCellTip(anchor, evs, cells, bi, cur) {
+  const tip = $('#pill-tip');
+  const steps = cells.map((v, i) => ({ v, i })).filter(({ v, i }) => i >= Math.max(bi, 0) && (i === bi || i === cur || v !== cells[i - 1]));
+  const sep = sepOf(steps.map(({ v }) => v));
+  const split = (v) => (v == null ? null : sep && !noSplit(v) ? v.split(sep) : [v]);
+  const ref = bi < 0 ? null : split(cells[bi]);
+  const width = Math.max(1, ...steps.map(({ v }) => split(v)?.length ?? 0));
+  const grid = h('div', { class: 'tip-grid' });
+  grid.style.gridTemplateColumns = `auto auto repeat(${width}, auto)`;
+  for (const { v, i } of steps) {
+    const parts = split(v);
+    grid.append(h('span', { class: 'tip-mark' }, i === bi ? '⚑' : i === cur ? '▸' : ''), hitIcon(evs[i]));
+    if (!parts) { grid.append(h('span', { class: 'muted', style: `grid-column: span ${width}` }, '— not set')); continue; }
+    for (let k = 0; k < width; k += 1) {
+      const part = parts[k];
+      const differs = i !== bi && ref != null && part != null && part !== ref[k];
+      grid.append(h('span', { class: 'tip-part' + (differs ? ' diff' : '') + (i === cur ? ' cur' : '') }, part == null ? '' : `${part}${k < parts.length - 1 ? sep : ''}`));
+    }
+  }
+  tip.replaceChildren(grid);
+  tip.classList.add('wide');
+  placeTip(anchor);
+}
+function openHitGroup(id, group) {
+  const set = S.horizontal ? S.openGroupsH : S.openGroups;
+  set.add(group);
+  lsSet(S.horizontal ? 'aajr.groupsH' : 'aajr.groups', JSON.stringify([...set]));
+  if (!S.horizontal) { S.expanded = id; S.autoScroll = false; }
+  rerenderView();
+  updateStickyTop();
+  if (!S.horizontal) focusRow(id);
+}
 function eventRow(e, opts = {}) {
   const tab = tabOf(e);
   const t = titleOf(e);
   const open = S.expanded === e.event_id;
   const n = (o) => Object.keys(o ?? {}).length;
-  const pill = (kind, count, label) => (count ? chip(kind, String(count), `${count} ${label}`) : null);
-  // Columns: hit summary | favorite events | favorite dimensions (only when favorites exist).
-  const cols = (S.settings.favorites ?? []).length > 0;
+  const pill = (kind, count, label, group) => (count ? groupPill(chip(kind, String(count), `${count} ${label}`), group, e, kind) : null);
+  const favs = (S.settings.favorites ?? []).length > 0;
   const shots = (S.shots ?? []).length > 0;
   const ct = callType(e);
-  const row = h('div', { class: `row src-${e.source} ct-${ct}` + (cols ? ' cols' : '') + (shots ? ' shots' : '') + (opts.match ? ' match' : '') + (open ? ' open' : ''), 'data-id': e.event_id, title: SRC[e.source],
-    onclick: (ev) => { if (!ev.target.closest('.title-btn, .row-main, .chip-btn, .col-resize')) toggleHit(e.event_id); } },
+  // Line 1: icon, time, title over the full width. Line 2 (indented): events | dimensions, each followed by its favorites.
+  const row = h('div', { class: `row src-${e.source} ct-${ct}` + (shots ? ' shots' : '') + (opts.match ? ' match' : '') + (open ? ' open' : ''), 'data-id': e.event_id, title: SRC[e.source],
+    onclick: (ev) => {
+      const g = ev.target.closest('[data-group]')?.dataset.group;
+      if (g) openHitGroup(e.event_id, g);
+      else if (!ev.target.closest('.title-btn, .row-main, .chip-btn, .col-resize')) toggleHit(e.event_id);
+    } },
     h('div', { class: 'row-left' },
-    h('button', { type: 'button', class: 'row-main meta', 'aria-expanded': String(open), onclick: () => toggleHit(e.event_id) },
-      hitIcon(e),
-      h('span', { class: 'sr-only' }, CALL_TYPES[ct][0]),
-      h('span', { class: 'mono' }, fmtTime(e.timestamp)),
-      h('span', { class: 'badge', title: tab.title }, tab.badge),
-      h('span', { class: 'sr-only' }, SRC[e.source]),
-      e.parse_status !== 'complete' ? h('span', { class: 'pstat ' + e.parse_status, title: e.parse_status }, icon(e.parse_status === 'partial' ? 'warn' : 'fail')) : null,
-      opts.match ? h('span', { title: 'Matches filter' }, icon('star', { filled: true })) : null,
-      opts.delta != null ? h('span', { class: 'delta' }, fmtDur(opts.delta)) : null),
-    h('button', { type: 'button', class: 'title-btn' + (t.muted ? ' muted' : ''), title: 'Choose the dimension shown here', 'aria-haspopup': 'dialog', onclick: (ev) => openTitlePicker(ev.currentTarget) },
-      t.label ? h('span', { class: 'title-label' }, t.label) : null, t.text),
-    h('span', { class: 'chips' },
-      pill('ev', e.events.length, 'events'), pill('evar', n(e.evars), 'eVars'), pill('prop', n(e.props), 'props'),
-      pill('list', n(e.list_vars), 'list variables'), pill('hier', n(e.hierarchies), 'hierarchies'),
-      e.products.length ? chip('prod', [icon('cart', { size: 11 }), ` ${e.products.length}`], `${e.products.length} products`) : null),
-    ),
-    cols ? h('div', { class: 'favs' }, colResizer(1), favChips(e, true)) : null,
-    cols ? h('div', { class: 'favs' }, colResizer(2), favChips(e, false)) : null,
+      h('div', { class: 'row-top' },
+        h('button', { type: 'button', class: 'row-main meta', 'aria-expanded': String(open), onclick: () => toggleHit(e.event_id) },
+          hitIcon(e),
+          h('span', { class: 'sr-only' }, CALL_TYPES[ct][0]),
+          h('span', { class: 'mono' }, fmtShort(e.timestamp)),
+          S.journeyGroup === 'tab' ? null : h('span', { class: 'badge', title: tab.title }, tab.badge),
+          h('span', { class: 'sr-only' }, SRC[e.source]),
+          e.parse_status !== 'complete' ? h('span', { class: 'pstat ' + e.parse_status, title: e.parse_status }, icon(e.parse_status === 'partial' ? 'warn' : 'fail')) : null,
+          opts.match ? h('span', { title: 'Matches filter' }, icon('star', { filled: true })) : null),
+        h('button', { type: 'button', class: 'title-btn row-title' + (t.muted ? ' muted' : ''), title: `${t.label ? `${t.label} ` : ''}${t.text}\n\nClick to choose the dimension shown here`, 'aria-haspopup': 'dialog', onclick: (ev) => openTitlePicker(ev.currentTarget) },
+          t.label ? h('span', { class: 'title-label' }, t.label) : null, t.text),
+        opts.delta != null ? h('span', { class: 'delta' }, fmtDur(opts.delta)) : null),
+      h('div', { class: 'row-sub' },
+        h('div', { class: 'sub' }, h('span', { class: 'chips' }, pill('ev', e.events.length, 'events', 'events')), favChips(e, true)),
+        h('div', { class: 'sub' }, favs ? colResizer(1) : null,
+          h('span', { class: 'chips' },
+            pill('evar', n(e.evars), 'eVars', 'variables'), pill('prop', n(e.props), 'props', 'variables'),
+            pill('list', n(e.list_vars), 'list variables', 'variables'), pill('hier', n(e.hierarchies), 'hierarchies', 'variables'),
+            e.products.length ? groupPill(chip('prod', [icon('cart', { size: 11 }), ` ${e.products.length}`], `${e.products.length} products`), 'products', e, 'prod') : null),
+          favChips(e, false)))),
     shots ? shotCell(e) : null);
   return open ? [row, hitDetail(e)] : row;
 }
@@ -418,19 +605,256 @@ function fillHostSelects() {
     sel.replaceChildren(h('option', { value: '' }, all), ...opts.map((v) => h('option', { value: v, selected: v === S[key] }, v)));
   }
 }
-// Trash = clear the view only: hits up to the cutoff stay stored, Live hides them (per session, until the panel closes).
-function liveEvents() {
-  const cut = S.cleared.get(S.viewedId);
-  return cut ? S.events.filter((e) => e.timestamp > cut.timestamp || (e.timestamp === cut.timestamp && e.seq > cut.seq)) : S.events;
+// Collapse presentation only; filters, pinned history and exports still use every matching hit.
+function eventRuns(entries, { merge = false, single = false } = {}) {
+  if (!S.collapseNonPage) return entries;
+  const out = [];
+  let run = null;
+  for (const x of entries) {
+    // Separators (gaps, SPA routes) do not split a run of clicks.
+    if (run && (x.type === 'gap' || x.type === 'nav' || x.type === 'log')) { out.push(x); continue; }
+    if (x.type !== 'event' || x.e.hit_type === 'page_view') {
+      run = null;
+      out.push(x);
+      continue;
+    }
+    if (!run || (!merge && run.tab !== x.tab)) {
+      run = { type: 'nonpage', key: `${S.viewedId}:${x.e.event_id}`, tab: x.tab, items: [] };
+      out.push(run);
+    }
+    run.items.push(x);
+  }
+  // A run of one hit is shown as the hit itself, except in the row layout where clicks sit under their page view.
+  return single ? out : out.map((x) => x.type === 'nonpage' && x.items.length === 1 ? x.items[0] : x);
 }
-function clearView() {
-  const last = S.events.at(-1);
-  if (last) S.cleared.set(S.viewedId, { timestamp: last.timestamp, seq: last.seq });
-  renderLiveList();
+const runOpen = (run) => S.openRuns?.has(run.key) ?? false;
+function runToggle(run, compact = false) {
+  return h('button', { type: 'button', class: 'run-toggle', 'data-run': run.key, 'aria-expanded': String(runOpen(run)), title: `${run.items.length} non-page-view event${run.items.length === 1 ? '' : 's'}`, onclick: () => {
+    S.openRuns ??= new Set();
+    if (runOpen(run)) S.openRuns.delete(run.key); else S.openRuns.add(run.key);
+    S.autoScroll = false;
+    renderLiveList();
+    $(`[data-run="${CSS.escape(run.key)}"]`)?.focus();
+  } }, compact ? [runOpen(run) ? '▾ ' : '▸ ', hitIcon(run.items[0].e), ` ${run.items.length}`] : `${runOpen(run) ? '▾' : '▸'} ${run.items.length} non-page-view event${run.items.length === 1 ? '' : 's'}`);
+}
+// Compare matrix: variables as rows, hits as columns. The baseline hit (flag) marks what differs from there on, in later hits only.
+const MX_KINDS = [['ev', 'Events'], ['evar', 'eVars'], ['prop', 'Props'], ['list', 'List variables'], ['hier', 'Hierarchies']];
+const namesOf = (e, kind) => (kind === 'ev' ? e.events.map((x) => x.name) : Object.keys({ evar: e.evars, prop: e.props, list: e.list_vars, hier: e.hierarchies }[kind] ?? {}));
+// A page span starts at each page view and covers the clicks after it (the first span may start with clicks).
+const pageTitleBtn = (e) => {
+  const t = titleOf(e);
+  return h('button', { type: 'button', class: 'title-btn page-title' + (t.muted ? ' muted' : ''), title: `${t.text}\n\nClick to choose the dimension shown here`, 'aria-haspopup': 'dialog', onclick: (ev) => openTitlePicker(ev.currentTarget) },
+    t.label ? h('span', { class: 'title-label' }, t.label) : null, t.text);
+};
+// Persisted per recording, so a fresh panel (e.g. the side panel of a newly opened tab) keeps the comparison.
+function setBaseline(id) {
+  S.baseline = id;
+  lsSet('aajr.baseline', id ? JSON.stringify({ s: S.viewedId, id }) : null);
+}
+// One width for all hit columns, set by dragging the right edge of any column; persisted. Matrix: any cell edge; column layout: handles over the column edges.
+const clampW = (w) => Math.min(800, Math.max(80, Math.round(w)));
+let mxColW = clampW(Number(lsGet('aajr.mxcol')) || 150);
+let hColW = clampW(Number(lsGet('aajr.hcolw')) || 300);
+function dragWidth(ev, startW, apply, done) {
+  ev.preventDefault();
+  const startX = ev.clientX;
+  const move = (m) => apply(clampW(startW + m.clientX - startX));
+  const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); done(); };
+  addEventListener('pointermove', move);
+  addEventListener('pointerup', up);
+}
+const EDGE = 6;
+function mxEdge(ev) {
+  const cell = ev.target.closest?.('.matrix td:not(.mx-run), .matrix th.mx-col:not(.mx-run)');
+  return cell && cell.getBoundingClientRect().right - ev.clientX <= EDGE ? cell : null;
+}
+function attachMxResize(list, table) {
+  list.onpointermove = (ev) => { list.classList.toggle('mx-resizing', !!mxEdge(ev)); };
+  list.onpointerdown = (ev) => {
+    if (!mxEdge(ev)) return;
+    dragWidth(ev, mxColW, (w) => { mxColW = w; table.style.setProperty('--mx-col-w', `${w}px`); }, () => lsSet('aajr.mxcol', String(mxColW)));
+  };
+}
+// Column layout handles sit over the column edges, outside the scrolling columns (their scrollbars would eat a border zone).
+function placeHandles() {
+  const wrap = $('#live-list .hcols');
+  if (!wrap) return;
+  wrap.querySelectorAll('.hcol-resize').forEach((x) => x.remove());
+  const base = wrap.getBoundingClientRect().left;
+  for (const c of wrap.querySelectorAll('.hcol')) {
+    const handle = h('span', { class: 'hcol-resize', title: 'Drag to resize all columns', role: 'separator', 'aria-orientation': 'vertical' });
+    handle.style.left = `${c.getBoundingClientRect().right - base - EDGE / 2}px`;
+    handle.addEventListener('pointerdown', (ev) => dragWidth(ev, hColW, (w) => { hColW = w; $('#live-list').style.setProperty('--hcol-w', `${w}px`); alignColumns($('#live-list')); placeHandles(); }, () => lsSet('aajr.hcolw', String(hColW))));
+    wrap.append(handle);
+  }
+}
+function matrixView(items) {
+  const evs = items.map(({ e }) => e);
+  const indices = new Map(evs.map((e, i) => [e.event_id, i]));
+  const columns = eventRuns(liveEntries(items).filter((x) => x.type === 'event'), { merge: true }).filter((x) => x.type === 'event' || x.type === 'nonpage')
+    .flatMap((x) => x.type === 'nonpage' ? [{ run: x, e: x.items[0].e }, ...(runOpen(x) ? x.items : [])] : [x]);
+  const bi = evs.findIndex((e) => e.event_id === S.baseline);
+  const base = bi < 0 ? null : evs[bi];
+  const actual = S.cmpMode === 'actual';
+  let changed = 0;
+  const rows = MX_KINDS.flatMap(([kind, label]) => [...new Set(evs.flatMap((e) => namesOf(e, kind)))]
+    .filter((n) => !isHidden(kind, n)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).map((name) => {
+      const cells = evs.map((e) => { const v = valueOf(e, kind, name); return v === undefined ? undefined : String(v); });
+      const bv = base ? cells[bi] : undefined;
+      // "Actual" ignores hits that do not set the variable at all.
+      const diff = cells.map((v, i) => !!base && i > bi && v !== bv && !(actual && v === undefined));
+      const row = { kind, label, name, cells, diff, changed: diff.some(Boolean), click: cells.some((v, i) => v !== undefined && evs[i].hit_type !== 'page_view') };
+      if (row.changed) changed += 1;
+      return row;
+    }));
+  const shown = base && S.cmpMode !== 'all' ? rows.filter((r) => r.changed) : rows;
+  // Optional split: variables that only page views set (clicks never carry them) first, then the ones clicks set.
+  const sections = S.splitLevels ? [['Page view level', shown.filter((r) => !r.click)], ['Click level', shown.filter((r) => r.click)]] : [[null, shown]];
+  S.mxState = { base: !!base, changed };
+  refreshMxOptions();
+  const spans = [];
+  columns.forEach(({ e, run }, i) => { if (!spans.length || (!run && e.hit_type === 'page_view')) spans.push({ i, n: 1 }); else spans[spans.length - 1].n += 1; });
+  const pvAt = (i) => i > 0 && !columns[i].run && columns[i].e.hit_type === 'page_view';
+  const corner = h('th', { class: 'mx-corner', rowspan: 2 });
+  const pageRow = h('tr', { class: 'mx-pages' }, corner,
+    spans.map((sp) => h('th', { class: 'mx-page' + (pvAt(sp.i) ? ' pv' : ''), colspan: sp.n }, h('span', { class: 'mx-stick' }, pageTitleBtn(columns[sp.i].e)))));
+  const head = h('tr', {},
+    columns.map(({ e, run }, ci) => {
+      if (run) return h('th', { class: 'mx-col mx-run' }, runToggle(run, true));
+      const i = indices.get(e.event_id);
+      const title = titleOf(e);
+      return h('th', { class: 'mx-col' + (i === bi ? ' base' : i < bi ? ' before' : '') + (pvAt(ci) ? ' pv' : '') + (e.hit_type === 'page_view' ? ' isp' : '') },
+        h('div', { class: 'mx-h' }, hitIcon(e), h('span', { class: 'mono mx-time' }, fmtShort(e.timestamp)),
+          h('button', { type: 'button', class: 'base-btn', 'aria-pressed': String(i === bi), 'aria-label': i === bi ? 'Remove baseline' : 'Use this hit as baseline', title: i === bi ? 'Remove baseline' : 'Use this hit as baseline: show what changes from here on',
+            onclick: () => { setBaseline(i === bi ? null : e.event_id); renderLiveList(); } }, icon('flag', { size: 12 }))),
+        title.label !== 'page_url' ? h('div', { class: 'mx-title', title: title.text }, title.text) : null);
+    }));
+  S.mxCollapsed ??= new Set();
+  const fold = (key, cls, text) => {
+    const closed = S.mxCollapsed.has(key);
+    return h('tr', { class: cls }, h('th', { colspan: columns.length + 1 }, h('button', { type: 'button', class: 'mx-fold mx-stick', 'aria-expanded': String(!closed), onclick: () => {
+      if (closed) S.mxCollapsed.delete(key); else S.mxCollapsed.add(key);
+      renderLiveList();
+    } }, `${closed ? '▸' : '▾'} ${text}`)));
+  };
+  const body = sections.flatMap(([title, list]) => {
+    if (!list.length) return [];
+    const secKey = `sec:${title}`;
+    return [
+      title ? fold(secKey, 'mx-sec', `${title} (${list.length})`) : null,
+      ...(title && S.mxCollapsed.has(secKey) ? [] : MX_KINDS.flatMap(([kind, label]) => {
+        const group = list.filter((r) => r.kind === kind);
+        if (!group.length) return [];
+        const grpKey = `grp:${title}:${kind}`;
+        return [fold(grpKey, 'mx-grp', `${label} (${group.length})`),
+          ...(S.mxCollapsed.has(grpKey) ? [] : group).map((r) => {
+            const fav = (S.settings.favorites ?? []).includes(pinKey(r.kind, r.name));
+            return h('tr', { class: [r.changed && 'changed', fav && 'favorite'].filter(Boolean).join(' ') },
+              h('th', { class: 'mx-label' }, varChip(r.kind, r.name), fav ? h('span', { class: 'mx-star', title: 'Favorite', 'aria-label': 'Favorite' }, icon('star', { filled: true, size: 12 })) : null, nameTag(r.kind, r.name)),
+              columns.map(({ e, run }, ci) => {
+                if (run) return h('td', { class: 'mx-run', 'aria-label': `${run.items.length} grouped non-page-view events` }, '…');
+                const i = indices.get(e.event_id), v = r.cells[i];
+                const td = h('td', { class: [r.kind === 'ev' && 'ctr', r.diff[i] && 'diff', i === bi && 'base', v === undefined && 'none', pvAt(ci) && 'pv', e.hit_type === 'page_view' && 'isp'].filter(Boolean).join(' ') }, v === undefined ? '' : v);
+                td.addEventListener('mouseenter', () => { clearTimeout(tipT); tipT = setTimeout(() => showCellTip(td, evs, r.cells, bi, i), 120); });
+                td.addEventListener('mouseleave', hidePillTip);
+                return td;
+              }));
+          })];
+      })),
+    ].filter(Boolean);
+  });
+  const cols = h('colgroup', {}, h('col', { class: 'mx-labelw' }), columns.map(({ run }) => h('col', { class: run ? 'mx-runw' : 'mx-colw' })));
+  const table = h('table', { class: 'matrix' }, cols, h('thead', {}, pageRow, head), h('tbody', {}, body));
+  table.style.setProperty('--mx-col-w', `${mxColW}px`);
+  table.style.setProperty('--mx-runs', String(columns.filter((c) => c.run).length));
+  table.style.setProperty('--mx-cols', String(columns.filter((c) => !c.run).length));
+  return h('div', { class: 'mx-wrap' }, table);
+}
+// Column layout: one column per hit, header + the same expandable groups as the row detail.
+function hitColumn(e, opts) {
+  const tab = tabOf(e);
+  const t = titleOf(e);
+  const n = (o) => Object.keys(o ?? {}).length;
+  const pill = (kind, count, label, group) => (count ? groupPill(chip(kind, String(count), `${count} ${label}`), group, e, kind) : null);
+  return h('section', { class: `hcol src-${e.source} ct-${callType(e)}` + (opts.match ? ' match' : '') + (e.hit_type === 'page_view' ? ' isp' : ''), 'data-id': e.event_id },
+    (S.shots ?? []).length ? h('div', { class: 'hcol-shot' }, shotCell(e)) : null,
+    h('header', { class: 'hcol-h' },
+      h('div', { class: 'meta' },
+        hitIcon(e), h('span', { class: 'mono' }, fmtShort(e.timestamp)), S.journeyGroup === 'tab' ? null : h('span', { class: 'badge', title: tab.title }, tab.badge),
+        e.parse_status !== 'complete' ? h('span', { class: 'pstat ' + e.parse_status, title: e.parse_status }, icon(e.parse_status === 'partial' ? 'warn' : 'fail')) : null,
+        opts.delta != null ? h('span', { class: 'delta' }, fmtDur(opts.delta)) : null),
+      h('button', { type: 'button', class: 'title-btn hcol-title' + (t.muted ? ' muted' : ''), title: `${t.text}\n\nClick to choose the dimension shown here`, 'aria-haspopup': 'dialog', onclick: (ev) => openTitlePicker(ev.currentTarget) },
+        t.label ? h('span', { class: 'title-label' }, t.label) : null, t.text),
+      h('span', { class: 'chips', onclick: (ev) => { const g = ev.target.closest('[data-group]')?.dataset.group; if (g) openHitGroup(e.event_id, g); } },
+        pill('ev', e.events.length, 'events', 'events'), pill('evar', n(e.evars), 'eVars', 'variables'), pill('prop', n(e.props), 'props', 'variables'),
+        pill('list', n(e.list_vars), 'list variables', 'variables'), pill('hier', n(e.hierarchies), 'hierarchies', 'variables'),
+        e.products.length ? groupPill(chip('prod', [icon('cart', { size: 11 }), ` ${e.products.length}`], `${e.products.length} products`), 'products', e, 'prod') : null),
+      (S.settings.favorites ?? []).length ? h('div', { class: 'hcol-favs' }, favChips(e, true), favChips(e, false)) : null),
+    hitDetail(e));
+}
+function horizontalList(entries, highlight) {
+  let prev = null;
+  // One block per page: a title bar over the page view and the clicks after it, then their columns.
+  const pages = [];
+  let cur = null;
+  if (S.journeyGroup === 'tab') {
+    // Hits of the same tab sit together, each tab introduced by a separator; gaps and journey marks stay with the tab before them.
+    const order = [];
+    const by = new Map();
+    let last = null;
+    for (const x of entries) {
+      const id = x.tab ?? last;
+      last = id;
+      if (!by.has(id)) { by.set(id, []); order.push(id); }
+      by.get(id).push(x);
+    }
+    entries = order.flatMap((id) => { const t = S.tabs.get(id) ?? NO_TAB; return [{ type: 'tabhead', label: `${t.badge} · ${t.title}` }, ...by.get(id)]; });
+  }
+  for (const x of eventRuns(entries, { merge: true })) {
+    if (x.type === 'tabhead') { pages.push({ first: null, pv: false, kids: [h('div', { class: 'hsep tabhead' + (S.tabLabels ? '' : ' bare'), title: x.label, role: 'separator', 'aria-label': x.label }, S.tabLabels ? x.label : null)] }); cur = null; continue; }
+    const isHit = x.type === 'event';
+    if ((isHit || x.type === 'nonpage') && (!cur || (isHit && x.e.hit_type === 'page_view'))) { cur = { first: isHit ? x.e : x.items[0].e, pv: pages.length > 0 && isHit && x.e.hit_type === 'page_view', kids: [] }; pages.push(cur); }
+    if (!cur) { cur = { first: null, pv: false, kids: [] }; pages.push(cur); }
+    let node;
+    if (x.type === 'nonpage') {
+      const hits = x.items.map((item) => {
+        const d = S.showDelta && prev != null ? item.ts - prev : null;
+        prev = item.ts;
+        return runOpen(x) ? hitColumn(item.e, { delta: d, match: highlight && item.match }) : null;
+      });
+      node = h('div', { class: 'run-columns' }, runToggle(x, true), hits);
+    } else if (x.type === 'gap') node = h('div', { class: 'hsep gap' }, gapRow(x.g).textContent);
+    else if (x.type === 'log') node = h('div', { class: 'hsep log', title: x.items.map(logLine).join('\n') }, `Launch log ×${x.items.length}`);
+    else if (x.type === 'nav') node = !S.navRows ? null : h('div', { class: 'hsep' }, navRow(x.n, S.journeyGroup === 'tab', x.count).textContent);
+    else if (x.type === 'mark') node = h('div', { class: 'hsep' }, `${x.m.j.name} ${x.m.edge === 'start' ? 'started' : 'ended'} · ${fmtShort(x.m.edge === 'start' ? x.m.j.from : x.m.j.to)}`);
+    else {
+      const d = S.showDelta && prev != null ? x.ts - prev : null;
+      prev = x.ts;
+      node = hitColumn(x.e, { delta: d, match: highlight && x.match });
+    }
+    if (node) cur.kids.push(node);
+  }
+  return h('div', { class: 'hcols' }, pages.map((pg) => h('div', { class: 'hpage' + (pg.pv ? ' pv' : '') },
+    h('div', { class: 'hpage-h' }, h('span', { class: 'mx-stick' }, pg.first ? pageTitleBtn(pg.first) : null)),
+    h('div', { class: 'hpage-cols' }, pg.kids))));
+}
+// Deletes the viewed session's hits for good; an active recording keeps running.
+async function clearHits() {
+  if (!S.session || !S.events.length) return;
+  if (!(await confirmDialog(`Delete all ${S.events.length} hits of "${S.session.name}" from this browser? This cannot be undone.`, 'Delete'))) return;
+  try {
+    await send({ cmd: 'clear', session_id: S.session.session_id });
+    toast('Hits deleted.');
+    await refresh();
+  } catch (e) {
+    toast(e.message === 'Unknown command clear'
+      ? 'Could not delete: reload the extension in your browser extensions page, then reopen this panel and try again.'
+      : `Could not delete: ${e.message}`);
+  }
 }
 function liveItems() {
   const p = profile();
-  return liveEvents()
+  return S.events
     .map((e) => ({ e, match: p ? matchesProfile(e, p, tabOf) : false }))
     .filter(({ e, match }) => (!S.warningsOnly || e.parse_status !== 'complete') && (!S.pageHost || pageHost(e) === S.pageHost) && (!S.server || e.tracking_server === S.server) && (!S.callType || callType(e) === S.callType) && inJourneyFocus(e) && (!S.search || searchHit(e, S.search)) && (!p || !S.onlyMatching || match));
 }
@@ -441,6 +865,9 @@ function clearFilters() {
 }
 function renderLive() {
   const views = $('#views');
+  views.classList.remove('h');
+  $('#panel').classList.remove('aside');
+  S.shown = null;
   if (!S.session) {
     views.replaceChildren(empty('Not recording.', 'Press Start recording, then browse as usual. Closing this panel does not stop recording.'));
     return;
@@ -458,7 +885,7 @@ function renderLive() {
     renderLive();
   } }, h('option', { value: '' }, 'No filter'), S.profiles.map((p) => h('option', { value: p.profile_id, selected: p.profile_id === S.settings.active_filter_profile_id }, p.name)));
   const only = h('label', {}, h('input', { type: 'checkbox', checked: S.onlyMatching, disabled: !profile(), onchange: (e) => { S.onlyMatching = e.target.checked; renderLiveList(); } }), ' only matching');
-  const search = h('input', { type: 'search', class: 'grow', placeholder: 'Search events, page, values', 'aria-label': 'Search', value: S.search, oninput: (e) => { S.search = e.target.value; renderLiveList(); } });
+  const search = h('input', { type: 'search', class: 'search', placeholder: 'Search events, page, values', 'aria-label': 'Search', value: S.search, oninput: (e) => { S.search = e.target.value; renderLiveList(); } });
   const hostSel = (id, label, key) => h('select', { id, 'aria-label': label, onchange: (e) => { S[key] = e.target.value; renderLiveList(); } });
   const pageSel = hostSel('page-host', 'Page host', 'pageHost');
   const serverSel = hostSel('server-host', 'Tracking server', 'server');
@@ -469,35 +896,84 @@ function renderLive() {
   const typeSel = h('select', { 'aria-label': 'Call type', onchange: (e) => { S.callType = e.target.value; renderLiveList(); } },
     h('option', { value: '' }, 'All call types'), Object.entries(CALL_TYPES).map(([v, [label]]) => h('option', { value: v, selected: v === S.callType }, label)));
   const seg = h('select', { 'aria-label': 'Group by', onchange: (e) => { S.journeyGroup = e.target.value; renderLiveList(); } },
-    [['merged', 'No grouping'], ['journey', 'Group by journey'], ['tab', 'Group by tab'], ['page', 'Group by page']].map(([v, l]) => h('option', { value: v, selected: S.journeyGroup === v }, l)));
-  const report = h('button', { type: 'button', 'aria-label': 'Export journey report', title: 'Export an HTML report of the shown hits (current filters and journey focus)', onclick: exportReport }, icon('download'));
-  const trash = h('button', { type: 'button', 'aria-label': 'Clear view', title: 'Clear view (hits stay saved in the session)', onclick: clearView }, icon('trash'));
+    (S.horizontal ? [['merged', 'No grouping'], ['tab', 'Group by tab']] : [['merged', 'No grouping'], ['journey', 'Group by journey'], ['tab', 'Group by tab'], ['page', 'Group by page']]).map(([v, l]) => h('option', { value: v, selected: S.journeyGroup === v }, l)));
   // Profile select only when profiles exist (T-008); they are managed in Settings.
   const hasProfiles = S.profiles.length > 0;
-  views.replaceChildren(h('div', { class: 'toolbar' }, hasProfiles ? sel : null, hasProfiles ? only : null, pageSel, serverSel, typeSel, journeySel, seg, search, report, trash, h('div', { class: 'info', id: 'live-info' }), h('div', { class: 'pinned', id: 'pinned' })), h('div', { id: 'live-list', onkeydown: listKeys }));
+  views.replaceChildren(h('div', { class: 'toolbar' },
+    sect('filters', 'Filters', h('div', { class: 'filters' }, hasProfiles ? sel : null, hasProfiles ? only : null, pageSel, serverSel, typeSel, journeySel, seg, search)),
+    sect('pinned', 'Pinned', h('div', { class: 'pinned', id: 'pinned' }))), h('div', { id: 'live-list', onkeydown: listKeys }));
+  views.classList.toggle('h', S.horizontal);
+  // DevTools tab: header and filters stack in a fixed column on the left, the hit columns scroll to its right.
+  $('#panel').classList.toggle('aside', S.horizontal && LAYOUT_CTX === 'horizontal');
+  // Screenshots load late; their height decides where every column header starts.
+  $('#live-list').addEventListener('load', () => { alignColumns($('#live-list')); placeHandles(); }, true);
+  // Cmd (or Ctrl) + wheel scrolls all hit columns together.
+  $('#live-list').addEventListener('wheel', (ev) => {
+    if (!S.horizontal || S.matrix || !(ev.metaKey || ev.ctrlKey)) return;
+    ev.preventDefault();
+    for (const c of $('#live-list').querySelectorAll('.hcol')) c.scrollTop += ev.deltaY;
+  }, { passive: false });
+  $('#live-list').addEventListener('scroll', () => {
+    if (!S.horizontal) return;
+    const l = $('#live-list');
+    S.autoScroll = l.scrollLeft + l.clientWidth >= l.scrollWidth - 24;
+  });
   renderLiveList();
+}
+// Same height for the favorites block of every column, so the detail groups below start on one line.
+function alignColumns(list) {
+  // Open groups of one kind get the height of the tallest, so the groups below start on one line in every column.
+  const groups = [...list.querySelectorAll('details.grp[data-group]')];
+  for (const g of groups) g.style.minHeight = '';
+  const by = new Map();
+  for (const g of groups.filter((x) => x.open)) by.set(g.dataset.group, [...(by.get(g.dataset.group) ?? []), g]);
+  for (const els of by.values()) {
+    const max = Math.max(...els.map((el) => el.offsetHeight));
+    for (const el of els) el.style.minHeight = `${max}px`;
+  }
+  for (const sel of ['.hcol-favs', '.hcol-shot']) {
+    const els = [...list.querySelectorAll(sel)];
+    for (const el of els) el.style.minHeight = '';
+    const max = Math.max(0, ...els.map((el) => el.offsetHeight));
+    for (const el of els) el.style.minHeight = `${max}px`;
+  }
 }
 function renderLiveList() {
   const list = $('#live-list');
   if (!list) return;
+  hidePillTip();
   saveViewState();
   fillHostSelects();
-  const items = liveItems(), p = profile(), total = liveEvents().length;
+  const items = liveItems(), p = profile();
   renderPinned(items.map(({ e }) => e));
-  const hidden = S.events.length - total;
-  const filtered = p || S.search || S.warningsOnly || S.pageHost || S.server || S.callType || S.journeyFocus;
-  $('#live-info').replaceChildren(
-    h('span', {}, filtered ? `${items.length} of ${total} shown${S.warningsOnly ? ' · warnings only' : ''}` : `${total} hits`,
-      hidden ? ` · ${hidden} cleared ` : '',
-      hidden ? h('button', { type: 'button', class: 'link', onclick: () => { S.cleared.delete(S.viewedId); renderLiveList(); } }, 'Show all') : ''),
-    filtered ? h('button', { type: 'button', class: 'link', onclick: clearFilters }, 'Clear') : '');
-  if (!total) {
-    list.replaceChildren(h('div', {}, empty('View cleared.', `New hits appear here. ${hidden} earlier hits are still saved in this session.`)));
+  const filtered = isFiltered();
+  const clear = $('#clear-filters');
+  if (clear) clear.disabled = !filtered;
+  S.shown = { n: items.length, filtered };
+  renderFooter();
+  if (!items.length) {
+    list.replaceChildren(h('div', {}, empty('No events match.', '')));
     return;
   }
-  if (!items.length) {
-    list.replaceChildren(h('div', {}, empty('No events match.', `${S.events.length} events are hidden by ${p ? `"${p.name}"` : 'the current criteria'}. The recording is unchanged.`,
-      h('button', { type: 'button', onclick: clearFilters }, 'Clear filter'))));
+  list.classList.toggle('mx', S.horizontal && S.matrix);
+  if (S.horizontal && S.matrix) {
+    const view = matrixView(items);
+    list.replaceChildren(view);
+    attachMxResize(list, view.firstChild);
+    if (S.autoScroll) list.scrollLeft = list.scrollWidth;
+    return;
+  }
+  if (S.horizontal) {
+    // Keep each column's own scroll position across re-renders.
+    const tops = new Map([...list.querySelectorAll('.hcol')].map((c) => [c.dataset.id, c.scrollTop]));
+    list.onpointermove = list.onpointerdown = null;
+    list.classList.remove('mx-resizing');
+    list.style.setProperty('--hcol-w', `${hColW}px`);
+    list.replaceChildren(horizontalList(liveEntries(items), p && !S.onlyMatching));
+    alignColumns(list);
+    placeHandles();
+    for (const c of list.querySelectorAll('.hcol')) c.scrollTop = tops.get(c.dataset.id) ?? 0;
+    if (S.autoScroll) list.scrollLeft = list.scrollWidth;
     return;
   }
   list.replaceChildren(...groupedLists(liveEntries(items), p && !S.onlyMatching),
@@ -534,31 +1010,89 @@ function inJourneyFocus(e) {
   return S.journeyFocus === 'any' ? !!j : j?.journey_id === S.journeyFocus;
 }
 // Grouping (merged / by tab / by page) with navigation separators and coverage gaps, limited to the shown hits' time span.
+// Launch debug messages: each belongs to the nearest hit of its tab within the window; the rest become "Launch log" items.
+const launchOn = () => !!S.settings.launch_debug && (S.logs ?? []).length > 0;
+function launchSplit() {
+  const key = `${S.logs?.length}:${S.events.length}:${S.settings.launch_window_ms}:${S.viewedId}`;
+  if (launchSplit.key === key) return launchSplit.val;
+  const win = S.settings.launch_window_ms ?? 1000;
+  const byTab = new Map();
+  for (const e of S.events) { if (!byTab.has(e.tab_id)) byTab.set(e.tab_id, []); byTab.get(e.tab_id).push(e); }
+  const byHit = new Map(), orphans = [];
+  for (const m of S.logs ?? []) {
+    if (m.kind === 'container') continue;
+    let best = null;
+    for (const e of byTab.get(m.tab_id) ?? []) if (Math.abs(e.timestamp - m.timestamp) <= win && (!best || Math.abs(e.timestamp - m.timestamp) < Math.abs(best.timestamp - m.timestamp))) best = e;
+    if (best) { if (!byHit.has(best.event_id)) byHit.set(best.event_id, []); byHit.get(best.event_id).push(m); } else orphans.push(m);
+  }
+  // Consecutive orphans of one tab, close in time, form one item.
+  const items = [];
+  for (const m of orphans) {
+    const last = items.at(-1);
+    if (last && last.tab === m.tab_id && m.timestamp - last.items.at(-1).timestamp <= Math.max(win, 1000)) last.items.push(m);
+    else items.push({ type: 'log', ts: m.timestamp, tab: m.tab_id, items: [m] });
+  }
+  launchSplit.key = key;
+  launchSplit.val = { byHit, items };
+  return launchSplit.val;
+}
+// Rules named in a hit's debug messages, joined with the container read from its tab (code: readable library block, else runtime code).
+function launchRules(msgs, tab) {
+  const names = [...new Set(msgs.map((m) => /\bRule\s+["“'‘]([^"”'’]+)["”'’]/i.exec(m.text)?.[1]).filter(Boolean))];
+  const boxes = (S.logs ?? []).filter((l) => l.kind === 'container');
+  const box = boxes.findLast((l) => l.tab_id === tab) ?? boxes.at(-1);
+  return names.map((name) => ({ name, rule: box?.rules.find((r) => r.name === name) }));
+}
+const VARS = /\b(eVar\d+|prop\d+|event\d+|list\d+|hier\d+|pageName|channel|campaign|purchaseID|server|state|zip|products|events|pageType)\b/g;
+const launchOrphans = () => (launchOn() ? launchSplit().items : []);
 function liveEntries(items) {
   if (!items.length) return [];
   const lo = items[0].e.timestamp, hi = items.at(-1).e.timestamp;
   const tabs = new Set(items.map(({ e }) => e.tab_id));
   const s = S.session;
   const inRange = (ts) => ts >= lo && ts <= hi;
-  return [
+  return collapseNavs([
     ...items.map(({ e, match }) => ({ type: 'event', ts: e.timestamp, tab: e.tab_id, e, match })),
     ...S.navs.filter((n) => tabs.has(n.tab_id) && inRange(n.started_at)).map((n) => ({ type: 'nav', ts: n.started_at, tab: n.tab_id, n })),
+    ...launchOrphans().filter((o) => tabs.has(o.tab) && inRange(o.ts)),
     ...(s?.pauses ?? []).filter((p) => inRange(p.from)).map((p) => ({ type: 'gap', ts: p.from, g: { kind: 'pause', ts: p.from, to: p.to } })),
-    ...(s?.restarts ?? []).filter(inRange).map((ts) => ({ type: 'gap', ts, g: { kind: 'restart', ts } })),
     ...(s?.journeys ?? []).flatMap((j) => [
       inRange(j.from) ? { type: 'mark', ts: j.from, m: { j, edge: 'start' } } : null,
       j.to != null && inRange(j.to) ? { type: 'mark', ts: j.to, m: { j, edge: 'end' } } : null,
     ]).filter(Boolean),
-  ].sort((a, b) => a.ts - b.ts);
+  ].sort((a, b) => a.ts - b.ts));
+}
+// Navigations of a tab with no hit in between collapse into the last one (the page the next hits belong to); x.count = how often that URL occurred in the run.
+function collapseNavs(entries) {
+  const runs = new Map();
+  const out = [];
+  for (const x of entries) {
+    if (x.type === 'event') runs.delete(x.tab);
+    if (x.type === 'nav') {
+      const r = runs.get(x.tab);
+      const urls = r?.urls ?? new Map();
+      urls.set(x.n.url, (urls.get(x.n.url) ?? 0) + 1);
+      x.count = urls.get(x.n.url);
+      if (r) out[r.at] = null;
+      runs.set(x.tab, { at: out.length, urls });
+    }
+    out.push(x);
+  }
+  return out.filter(Boolean);
+}
+const logLine = (m) => `${fmtShort(m.timestamp)} ${m.level === 'log' ? '' : `${m.level} `}${m.text}`;
+function logRow(x) {
+  const d = h('details', { class: 'logitem' }, h('summary', { class: 'logitem-sum' }, `Launch log · ${x.items.length} message${x.items.length === 1 ? '' : 's'} · ${fmtShort(x.ts)} `, h('span', { class: 'muted' }, x.items[0].text)),
+    h('pre', { class: 'launch-log' }, x.items.map(logLine).join('\n')));
+  return h('li', { class: 'logrow' }, d);
 }
 function gapRow(g) {
-  return h('li', { class: 'gap' }, g.kind === 'pause'
-    ? `❚❚ Paused ${fmtShort(g.ts)}–${g.to ? fmtShort(g.to) : 'now'}${g.to ? ` (${fmtDur(g.to - g.ts).slice(1)})` : ''}. Nothing recorded.`
-    : `⟳ Extension restarted at ${fmtShort(g.ts)}. Requests during the restart may be missing.`);
+  return h('li', { class: 'gap' }, `❚❚ Paused ${fmtShort(g.ts)}–${g.to ? fmtShort(g.to) : 'now'}${g.to ? ` (${fmtDur(g.to - g.ts).slice(1)})` : ''}. Nothing recorded.`);
 }
 const navKind = { document: '⤓ page load', history: '↪ SPA route', fragment: '# fragment' };
-function navRow(n) {
-  return h('li', { class: 'sep' }, `${(S.tabs.get(n.tab_id) ?? NO_TAB).badge} · ${navKind[n.kind]} · ${hostPath(n.url)}`);
+const navText = (n, inTab) => `${inTab ? '' : `${(S.tabs.get(n.tab_id) ?? NO_TAB).badge} · `}${navKind[n.kind]} · ${hostPath(n.url)}`;
+function navRow(n, inTab, count) {
+  return h('li', { class: 'sep' }, h('span', {}, navText(n, inTab)), count > 1 ? h('span', { class: 'muted', title: `${count} navigations to this URL in a row` }, `×${count}`) : null);
 }
 // A collapsible group section; collapsed state per group key survives re-renders.
 function groupSection(key, title, ...lists) {
@@ -568,18 +1102,25 @@ function groupSection(key, title, ...lists) {
   return d;
 }
 function groupedLists(entries, highlight) {
-  const listOf = (items) => {
-    let prev = null;
-    return h('ol', { class: 'list' }, items.map((x) => {
+  const listOf = (items, inTab, collapse = true, previous = null) => {
+    let prev = previous;
+    return h('ol', { class: 'list' }, (collapse ? eventRuns(items, { single: true }) : items).map((x) => {
+      if (x.type === 'nonpage') {
+        const children = runOpen(x) ? listOf(x.items, inTab, false, prev) : null;
+        prev = x.items.at(-1).ts;
+        return h('li', { class: 'nonpage-run' }, runToggle(x), children);
+      }
       if (x.type === 'gap') return gapRow(x.g);
-      if (x.type === 'nav') return navRow(x.n);
+      if (x.type === 'log') return logRow(x);
+      if (x.type === 'nav') return S.navRows ? navRow(x.n, inTab, x.count) : null;
       if (x.type === 'mark') {
         return h('li', { class: 'jmark' }, icon('flag', { size: 12 }), ` ${x.m.j.name} ${x.m.edge === 'start' ? 'started' : 'ended'} · ${fmtShort(x.m.edge === 'start' ? x.m.j.from : x.m.j.to)} `,
           h('button', { type: 'button', class: 'link', 'aria-label': `Rename ${x.m.j.name}`, title: 'Rename journey', onclick: (ev) => renameJourney(ev.currentTarget, S.viewedId, x.m.j) }, icon('edit', { size: 12 })));
       }
-      const d = prev == null ? null : x.ts - prev;
+      const d = S.showDelta && prev != null ? x.ts - prev : null;
       prev = x.ts;
-      return h('li', {}, eventRow(x.e, { delta: d, match: highlight && x.match }));
+      // Clicks sit indented under the page view they happened on.
+      return h('li', { class: x.e.hit_type.startsWith('link') ? 'child' : '' }, eventRow(x.e, { delta: d, match: highlight && x.match }));
     }));
   };
   if (S.journeyGroup === 'journey') {
@@ -602,7 +1143,7 @@ function groupedLists(entries, highlight) {
     for (const [id, t] of S.tabs) {
       const items = entries.filter((x) => x.tab === id || x.type === 'gap');
       const n = items.filter((x) => x.type === 'event').length;
-      if (n) out.push(groupSection(`tab:${id}`, `${t.badge} · ${t.title} (${n})`, listOf(items)));
+      if (n) out.push(groupSection(`tab:${id}`, `${t.badge} · ${t.title} (${n})`, listOf(items, true)));
     }
     return out;
   }
@@ -681,7 +1222,8 @@ async function exportReport() {
   const filters = [S.pageHost && `site ${S.pageHost}`, S.server && `server ${S.server}`, S.callType && CALL_TYPES[S.callType][0], S.search && `search "${S.search}"`,
     profile() && S.onlyMatching && `profile ${profile().name}`, S.warningsOnly && 'warnings only'].filter(Boolean);
   const entries = liveEntries(items).filter((x) => x.type !== 'gap').map((x) => {
-    if (x.type === 'nav') return { type: 'nav', label: `${(S.tabs.get(x.n.tab_id) ?? NO_TAB).badge} · ${navKind[x.n.kind]} · ${hostPath(x.n.url)}` };
+    if (x.type === 'nav') return { type: 'nav', label: navText(x.n) + (x.count > 1 ? ` ×${x.count}` : '') };
+    if (x.type === 'log') return { type: 'nav', label: `Launch log ×${x.items.length}` };
     if (x.type === 'mark') return { type: 'mark', label: `${x.m.j.name} ${x.m.edge === 'start' ? 'started' : 'ended'} · ${fmtShort(x.ts)}` };
     return x;
   });
@@ -704,7 +1246,6 @@ async function deleteAllUi() {
   if (!(await confirmDialog(`Delete all ${S.sessions.length} recordings with ${hits} hits and their screenshots from this browser? This cannot be undone.`, 'Delete all'))) return;
   try {
     await send({ cmd: 'delete-all' });
-    S.cleared.clear();
     toast('All recordings deleted.');
     await refresh();
   } catch (e) { toast(`Could not delete: ${e.message}`); }
@@ -771,26 +1312,31 @@ function renderSettings() {
     await saveSettings({ detection: { custom_patterns: c.values }, masking: { rules: m.values }, retain_raw: raw.checked });
     toast('Settings saved. They apply to new hits.');
   } },
-  h('h3', {}, 'Detection'),
+  h('h3', { id: 'set-detection' }, 'Detection'),
   h('ul', {}, BUILT_IN_PATTERNS.map((p) => h('li', {}, h('code', {}, p.pattern), ' ', p.source))),
   h('div', { class: 'field' }, h('label', { for: 'custom' }, 'Custom tracking URL patterns'), custom, h('small', { id: 'custom-help' }, 'One URL pattern per line. Matching requests are kept even if they cannot be decoded.')),
-  h('h3', {}, 'Privacy'),
+  h('h3', { id: 'set-privacy' }, 'Privacy'),
   h('label', { class: 'field' }, h('span', {}, raw, ' Keep raw requests (URL query, headers, body)')),
   h('div', { class: 'field' }, h('label', { for: 'masking' }, 'Mask these variables'), masking, h('small', { id: 'masking-help' }, 'One name or path per line. Values are replaced by [masked] before saving and cannot be restored. Empty by default.')),
   err,
   h('div', { class: 'controls' }, h('button', { type: 'submit', class: 'primary' }, 'Save settings')),
-  h('h3', {}, 'Permissions'),
+  h('h3', { id: 'set-permissions' }, 'Permissions'),
   h('p', {}, S.permission ? 'All-sites access: granted.' : 'All-sites access: not granted yet. Chrome asks when you start a recording.'),
-  h('h3', {}, 'Filter profiles'),
+  h('h3', { id: 'set-profiles' }, 'Filter profiles'),
   S.profiles.length ? h('ul', {}, S.profiles.map((p) => h('li', {}, h('strong', {}, p.name), ' ',
     h('button', { type: 'button', class: 'link', onclick: () => { S.editingProfile = structuredClone(p); renderSettings(); } }, 'Edit'), h('br'),
     h('span', { class: 'muted mono' }, `include any: ${p.include_rules.map(ruleText).join('; ') || 'all'}${p.exclude_rules.length ? ` · exclude: ${p.exclude_rules.map(ruleText).join('; ')}` : ''}`)))) : h('p', { class: 'muted' }, 'No filter profiles yet.'),
   h('p', {}, h('button', { type: 'button', onclick: () => { S.editingProfile = { profile_id: crypto.randomUUID(), name: 'New profile', include_rules: [{ field: 'event', op: 'equals', value: '' }], exclude_rules: [], show_matching_only: true, created_at: Date.now(), updated_at: Date.now() }; renderSettings(); } }, '+ New filter profile')),
-  h('h3', {}, 'Adobe names'),
+  h('h3', { id: 'set-launch' }, 'Adobe Launch'),
+  h('p', { class: 'muted' }, 'The "Launch debug" option turns on Launch debug mode in recorded pages (_satellite.setDebug) and stores its console messages with the recording. A message belongs to the nearest hit of the same tab within the window below; all others are listed as separate "Launch log" items.'),
+  h('div', { class: 'field' }, h('label', { for: 'launch-window' }, 'Attribution window (ms)'),
+    h('input', { id: 'launch-window', type: 'number', min: 0, max: 10000, step: 100, value: String(S.settings.launch_window_ms ?? 1000),
+      onchange: (e) => { const v = Math.min(10000, Math.max(0, Math.round(Number(e.target.value)) || 0)); e.target.value = String(v); saveSettings({ launch_window_ms: v }); } })),
+  h('h3', { id: 'set-names' }, 'Adobe names'),
   adobeSection(),
-  h('h3', {}, 'Recordings'),
+  h('h3', { id: 'set-recordings' }, 'Recordings'),
   h('p', {}, h('button', { type: 'button', disabled: !!S.rec.active_session_id, title: S.rec.active_session_id ? 'Stop the recording first' : null, onclick: deleteAllUi }, 'Delete all recordings')),
-  h('h3', {}, 'Import / export'),
+  h('h3', { id: 'set-io' }, 'Import / export'),
   h('p', { class: 'muted' }, 'Settings and filter profiles as one JSON file. Import replaces items with the same id.'),
   h('div', { class: 'controls' }, h('button', { type: 'button', onclick: exportConfig }, 'Export configuration'), importInput)));
 }
@@ -900,6 +1446,7 @@ async function importConfig(file) {
       detection: { custom_patterns: strings(s.detection?.custom_patterns).filter((p) => { try { new URLPattern(p); return true; } catch { return false; } }) },
       masking: { rules: strings(s.masking?.rules).filter((l) => /^[\w.*[\]-]+$/.test(l)) },
       retain_raw: s.retain_raw !== false,
+      hidden: strings(s.hidden),
     });
     await chrome.storage.local.set({ filterProfiles: S.profiles });
     toast(`Imported ${profiles.length} filter profiles.`);
@@ -915,24 +1462,13 @@ function valueOf(e, kind, name) {
   const v = { evar: e.evars, prop: e.props, list: e.list_vars, hier: e.hierarchies }[kind]?.[name];
   return v === undefined ? undefined : String(plain(v) ?? '');
 }
-// One entry per value change, oldest first; hits without the variable are skipped.
-function changes(events, kind, name) {
-  const out = [];
-  for (const e of events) {
-    const v = valueOf(e, kind, name);
-    if (v === undefined) continue;
-    if (out.length && out.at(-1).v === v) out.at(-1).n += 1;
-    else out.push({ v, ts: e.timestamp, n: 1 });
-  }
-  return out;
-}
 // Favorites: name=value chip on every hit row that sets it (T-006); other variables only appear as count pills.
 function favChips(e, events) {
   return (S.settings.favorites ?? []).filter((key) => key.startsWith('ev:') === events).map((key) => {
     const i = key.indexOf(':'), kind = key.slice(0, i), name = key.slice(i + 1);
     const v = valueOf(e, kind, name);
     if (v === undefined) return null;
-    return h('span', { class: 'fav-line' },
+    return h('span', { class: 'fav-line', title: `${nameOf(kind, name) ?? name}: ${v}` },
       h('button', { type: 'button', class: `chip ${kind} chip-btn`, title: `${nameOf(kind, name) ?? name}: ${v}`, 'aria-haspopup': 'dialog', onclick: (ev) => openPopover(ev.currentTarget, kind, name) }, name),
       nameTag(kind, name),
       h('span', { class: 'fav-val' }, ` = ${v.length > 80 ? v.slice(0, 79) + '…' : v}`));
@@ -942,6 +1478,12 @@ async function toggleFav(kind, name) {
   const key = pinKey(kind, name);
   const favs = S.settings.favorites ?? [];
   await saveSettings({ favorites: favs.includes(key) ? favs.filter((k) => k !== key) : [...favs, key] });
+  rerenderView();
+}
+async function toggleHidden(kind, name) {
+  const key = pinKey(kind, name);
+  const hidden = S.settings.hidden ?? [];
+  await saveSettings({ hidden: hidden.includes(key) ? hidden.filter((k) => k !== key) : [...hidden, key] });
   rerenderView();
 }
 async function togglePin(kind, name) {
@@ -966,6 +1508,7 @@ function openPopover(anchor, kind, name) {
     h('div', { class: 'actions' },
       h('button', { type: 'button', onclick: () => { closePopover(); togglePin(kind, name).then(() => toast(pinned ? `${name} unpinned.` : `${name} pinned to the top of Live.`)); } }, icon('pin'), pinned ? ' Unpin' : ' Pin'),
       h('button', { type: 'button', onclick: () => { closePopover(); toggleFav(kind, name).then(() => toast(fav ? `${name} removed from favorites.` : `${name} now shown on every hit.`)); } }, icon('star', { filled: fav }), fav ? ' Unfav' : ' Fav'),
+      h('button', { type: 'button', title: 'Hide this from the expanded lists (still counted). Click "(n hidden)" at the section header to show it again.', onclick: () => { closePopover(); toggleHidden(kind, name).then(() => toast(isHidden(kind, name) ? `${name} hidden.` : `${name} visible again.`)); } }, icon(isHidden(kind, name) ? 'view' : 'eye-off'), isHidden(kind, name) ? ' Unhide' : ' Hide'),
       h('button', { type: 'button', 'aria-label': 'Close', onclick: closePopover }, icon('close'))));
   showPopover(anchor);
   pop.querySelector('button').focus();
@@ -988,29 +1531,27 @@ function renderPinned(events) {
   const keys = S.settings.pinned ?? [];
   const pinNode = (key) => {
     const i = key.indexOf(':'), kind = key.slice(0, i), name = key.slice(i + 1);
-    const ch = changes(events, kind, name);
-    const last = ch.at(-1);
-    const d = h('details', { class: 'pin', open: S.openPins?.has(key) },
-      h('summary', { class: 'pin-sum', title: `${nameOf(kind, name) ?? name}: ${last ? last.v : 'not seen'}${ch.length > 1 ? ` (${ch.length} values)` : ''}` },
-        chip(kind, name), nameTag(kind, name), ' ',
-        h('span', { class: 'pin-val' }, last ? last.v : h('span', { class: 'muted' }, 'not seen')),
-        ch.length > 1 ? h('span', { class: 'muted' }, ` · ${ch.length} values`) : '',
-        h('button', { type: 'button', class: 'link pin-x', 'aria-label': `Unpin ${name}`, onclick: (ev) => { ev.preventDefault(); togglePin(kind, name); } }, icon('close', { size: 12 }))),
-      ch.length ? h('ol', { class: 'pin-hist' }, [...ch].reverse().map((c) => h('li', {}, h('span', { class: 'mono muted' }, fmtShort(c.ts)), ' ', c.v || h('span', { class: 'muted' }, '(empty)'), c.n > 1 ? h('span', { class: 'muted' }, ` ×${c.n}`) : ''))) : h('p', { class: 'muted' }, 'Not set in the shown hits.'));
-    d.addEventListener('toggle', () => { S.openPins ??= new Set(); if (d.open) S.openPins.add(key); else S.openPins.delete(key); saveViewState(); updateStickyTop(); });
-    return d;
+    const history = events.filter((e) => valueOf(e, kind, name) !== undefined);
+    const cells = history.map((e) => valueOf(e, kind, name));
+    const last = cells.at(-1);
+    const latest = last === undefined ? 'not seen' : last || '(empty)';
+    const show = (anchor) => {
+      if (history.length) showCellTip(anchor, history, cells, -1, history.length - 1);
+      else showTipRows(anchor, kind, [[name, 'Not set in the shown hits.']]);
+    };
+    const summary = h('button', { type: 'button', class: 'pin-sum link', 'aria-describedby': 'pill-tip', 'aria-label': `${nameOf(kind, name) ?? name}: ${latest}. Show value history.`,
+      onfocus: (ev) => show(ev.currentTarget), onblur: hidePillTip,
+      onclick: (ev) => show(ev.currentTarget),
+      onkeydown: (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); hidePillTip(); } } },
+      chip(kind, name), nameTag(kind, name), ' = ',
+      h('span', { class: 'pin-val' }, last === undefined ? h('span', { class: 'muted' }, latest) : latest));
+    summary.addEventListener('mouseenter', () => { clearTimeout(tipT); tipT = setTimeout(() => show(summary), 120); });
+    summary.addEventListener('mouseleave', hidePillTip);
+    return h('div', { class: 'pin' }, summary,
+      h('button', { type: 'button', class: 'link pin-x', 'aria-label': `Unpin ${name}`, onclick: () => { hidePillTip(); togglePin(kind, name); } }, icon('close', { size: 12 })));
   };
-  // With favorite columns (T-010): pinned events sit above the fav-events column, pinned dimensions above fav dimensions.
-  const cols = (S.settings.favorites ?? []).length > 0 && keys.length > 0;
-  box.classList.toggle('cols', cols);
-  if (cols) {
-    box.replaceChildren(
-      h('div', { class: 'pin-label muted' }, 'Pinned'),
-      h('div', { class: 'pin-col' }, keys.filter((k) => k.startsWith('ev:')).map(pinNode)),
-      h('div', { class: 'pin-col' }, keys.filter((k) => !k.startsWith('ev:')).map(pinNode)),
-      (S.shots ?? []).length ? h('div', {}) : null);
-    box.classList.toggle('shots', (S.shots ?? []).length > 0);
-  } else box.replaceChildren(...keys.map(pinNode));
+  box.replaceChildren(...keys.map(pinNode));
+  $('#sect-pinned').hidden = !keys.length;
   updateStickyTop();
 }
 
@@ -1026,6 +1567,7 @@ function rerenderView() {
 }
 function focusRow(id) { $(`#views .row[data-id="${CSS.escape(id)}"] .row-main`)?.focus(); }
 function toggleHit(id) {
+  if (S.horizontal) return;
   S.expanded = S.expanded === id ? null : id;
   if (S.expanded) S.autoScroll = false;
   rerenderView();
@@ -1049,10 +1591,26 @@ function valueNode(v) {
   return longText(v);
 }
 const sortKeys = (o) => Object.keys(o).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+// Hidden variables (popover → Hide) are left out of the expanded lists, but counted. "(n hidden)" next to a section header shows them again
+// (muted, so they can be unhidden from the popover); hovering it lists them.
+const isHidden = (kind, name) => (S.settings.hidden ?? []).includes(pinKey(kind, name));
+function hiddenToggle(kind, e) {
+  const hid = tipRows(e, kind).filter(([name]) => name && isHidden(kind, name));
+  if (!hid.length) return null;
+  const on = S.revealed.has(kind);
+  const b = h('button', { type: 'button', class: 'link hid-toggle', 'aria-pressed': String(on), title: on ? 'Hide them again' : 'Show them',
+    onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); hidePillTip(); if (on) S.revealed.delete(kind); else S.revealed.add(kind); rerenderView(); } }, `(${hid.length} hidden)`);
+  b.addEventListener('mouseenter', () => { clearTimeout(tipT); tipT = setTimeout(() => showTipRows(b, kind, hid), 120); });
+  b.addEventListener('mouseleave', hidePillTip);
+  return b;
+}
 function kv(obj, emptyText, kind, pinnable = true) {
-  const keys = sortKeys(obj ?? {});
-  if (!keys.length) return h('p', { class: 'muted' }, emptyText);
-  return h('dl', { class: 'kv' }, keys.map((k) => [h('dt', {}, kind ? (pinnable ? varChip(kind, k) : chip(kind, k)) : k, kind && pinnable ? nameTag(kind, k) : null), h('dd', {}, Array.isArray(obj[k]) && obj[k].every((x) => typeof x !== 'object') ? obj[k].join(' | ') : valueNode(obj[k]))]));
+  const all = sortKeys(obj ?? {});
+  if (!all.length) return h('p', { class: 'muted' }, emptyText);
+  const hides = kind && pinnable;
+  const keys = hides && !S.revealed.has(kind) ? all.filter((k) => !isHidden(kind, k)) : all;
+  if (!keys.length) return null;
+  return h('dl', { class: 'kv' }, keys.map((k) => [h('dt', { class: hides && isHidden(kind, k) ? 'is-hidden' : '' }, kind ? (pinnable ? varChip(kind, k) : chip(kind, k)) : k, kind && pinnable ? nameTag(kind, k) : null), h('dd', {}, Array.isArray(obj[k]) && obj[k].every((x) => typeof x !== 'object') ? obj[k].join(' | ') : valueNode(obj[k]))]));
 }
 function hitDetail(e) {
   const r = S.requests.get(e.capture_id);
@@ -1061,16 +1619,23 @@ function hitDetail(e) {
   const na = (v) => v ?? h('span', { class: 'muted' }, 'not in hit');
   const row = ([k, v]) => [h('dt', {}, k), h('dd', {}, v)];
   const group = (key, label, ...content) => {
-    const d = h('details', { class: 'grp', open: S.openGroups.has(key) }, h('summary', {}, label), ...content);
-    d.addEventListener('toggle', () => { if (d.open) S.openGroups.add(key); else S.openGroups.delete(key); lsSet('aajr.groups', JSON.stringify([...S.openGroups])); });
+    const set = S.horizontal ? S.openGroupsH : S.openGroups;
+    const d = h('details', { class: 'grp', open: set.has(key) }, h('summary', {}, label), ...content);
+    d.dataset.group = key;
+    d.addEventListener('toggle', () => {
+      // Cmd/Ctrl held: the same group opens or closes in every column.
+      if (modKey && S.horizontal) for (const o of document.querySelectorAll(`#live-list details[data-group="${key}"]`)) if (o.open !== d.open) o.open = d.open;
+      if (S.horizontal && !S.matrix) requestAnimationFrame(() => alignColumns($('#live-list')));
+      if (d.open) set.add(key); else set.delete(key); lsSet(S.horizontal ? 'aajr.groupsH' : 'aajr.groups', JSON.stringify([...set])); });
     return d;
   };
   const notice = e.parse_status !== 'complete'
     ? h('div', { class: 'notice ' + e.parse_status, role: 'note' }, h('strong', {}, icon(e.parse_status === 'partial' ? 'warn' : 'fail'), e.parse_status === 'partial' ? ' Partially decoded' : ' Not decoded'), h('ul', {}, e.parse_messages.map((m) => h('li', {}, m))))
     : null;
   const n = (o) => Object.keys(o ?? {}).length;
+  const hidden = (name) => S.settings?.hide_detail_sections?.includes(name);
   const groups = [
-    group('overview', 'Overview', h('dl', { class: 'kv' }, [
+    !hidden('overview') && group('overview', 'Overview', h('dl', { class: 'kv' }, [
       ['Time', `${fmtTime(e.timestamp)} (${new Date(e.timestamp).toISOString()})`], ['Source', SRC[e.source]], ['Method', `${e.request_method} · ${r?.request_type ?? '?'}`],
       ['Hit type', e.event_type ? `${e.hit_type} (${e.event_type})` : e.hit_type],
       ['Call type', CALL_TYPES[callType(e)][0]],
@@ -1079,12 +1644,12 @@ function hitDetail(e) {
       ['Referrer', e.referrer ? longText(e.referrer) : na(null)], e.link_name ? ['Link name', e.link_name] : null,
       ['Tab', `${tab.badge} · ${tab.title}`], ['Parse status', e.parse_status],
     ].filter(Boolean).map(row)), h('p', {}, copy(JSON.stringify(e, null, 2), 'JSON'))),
-    group('events', `Events (${e.events.length})`, e.events.length ? h('dl', { class: 'kv' }, e.events.map((x) => [h('dt', {}, varChip('ev', x.name), nameTag('ev', x.name)), h('dd', {}, x.value != null ? `value ${x.value}` : '', x.serial != null ? ` serial ${x.serial}` : '', x.value == null && x.serial == null ? h('span', { class: 'muted' }, 'counter') : '')])) : h('p', { class: 'muted' }, 'No events in this hit.')),
+    group('events', [`Events (${e.events.length}) `, hiddenToggle('ev', e)], e.events.length ? h('dl', { class: 'kv kv-ev' }, e.events.filter((x) => S.revealed.has('ev') || !isHidden('ev', x.name)).map((x) => [h('dt', { class: isHidden('ev', x.name) ? 'is-hidden' : '' }, varChip('ev', x.name), nameTag('ev', x.name)), h('dd', {}, x.value != null ? String(x.value) : '✓', x.serial != null ? ` serial ${x.serial}` : '')])) : h('p', { class: 'muted' }, 'No events in this hit.')),
     group('variables', `Variables (${n(e.evars) + n(e.props) + n(e.list_vars) + n(e.hierarchies)})`,
-      h('h3', {}, `eVars (${n(e.evars)})`), kv(e.evars, 'No eVars.', 'evar'),
-      h('h3', {}, `Props (${n(e.props)})`), kv(e.props, 'No props.', 'prop'),
-      n(e.list_vars) ? [h('h3', {}, 'List variables'), kv(e.list_vars, 'None.', 'list')] : null,
-      n(e.hierarchies) ? [h('h3', {}, 'Hierarchies'), kv(e.hierarchies, 'None.', 'hier')] : null),
+      h('h3', {}, `eVars (${n(e.evars)}) `, hiddenToggle('evar', e)), kv(e.evars, 'No eVars.', 'evar'),
+      h('h3', {}, `Props (${n(e.props)}) `, hiddenToggle('prop', e)), kv(e.props, 'No props.', 'prop'),
+      n(e.list_vars) ? [h('h3', {}, 'List variables ', hiddenToggle('list', e)), kv(e.list_vars, 'None.', 'list')] : null,
+      n(e.hierarchies) ? [h('h3', {}, 'Hierarchies ', hiddenToggle('hier', e)), kv(e.hierarchies, 'None.', 'hier')] : null),
     n(e.context_data) ? group('context', `Context data (${n(e.context_data)})`, kv(e.context_data, 'None.')) : null,
     group('products', `Products (${e.products.length})`, e.products.length ? e.products.map((p, j) => h('div', { class: 'card' },
       h('strong', {}, `${j + 1}. ${p.product ?? '(no product id)'}`),
@@ -1092,10 +1657,20 @@ function hitDetail(e) {
       n(p.events) ? [h('h3', {}, 'Product events'), kv(p.events, 'None.', 'ev', false)] : null,
       n(p.evars) ? [h('h3', {}, 'Merchandising eVars'), kv(p.evars, 'None.', 'evar', false)] : null,
       h('pre', { class: 'wrap' }, p.raw))) : h('p', { class: 'muted' }, e.source === 'websdk' && e.xdm?.productListItems ? 'No AA products string. XDM productListItems are in XDM (not merged).' : 'No products in this hit.')),
-    group('ids', `Visitor IDs & other (${n(e.visitor_ids) + n(e.other_params)})`,
+    !hidden('ids') && group('ids', `Visitor IDs & other (${n(e.visitor_ids) + n(e.other_params)})`,
       h('h3', {}, 'Visitor IDs'), kv(e.visitor_ids, 'None in this hit.'), h('h3', {}, 'Other parameters'), kv(e.other_params, 'None.')),
-    e.xdm ? group('xdm', 'XDM', h('p', { class: 'muted' }, 'Original XDM, not merged into Analytics variables (mapping happens in the datastream).'), h('pre', {}, JSON.stringify(e.xdm, null, 2))) : null,
-    group('raw', 'Raw request', rawRequest(r, copy, row)),
+    e.xdm && !hidden('xdm') ? group('xdm', 'XDM', h('p', { class: 'muted' }, 'Original XDM, not merged into Analytics variables (mapping happens in the datastream).'), h('pre', {}, JSON.stringify(e.xdm, null, 2))) : null,
+    !hidden('raw') && group('raw', 'Raw request', rawRequest(r, copy, row)),
+    launchOn() && launchSplit().byHit.has(e.event_id) && launchRules(launchSplit().byHit.get(e.event_id), e.tab_id).length ? group('launchrules', `Launch rules (${launchRules(launchSplit().byHit.get(e.event_id), e.tab_id).length})`,
+      launchRules(launchSplit().byHit.get(e.event_id), e.tab_id).map(({ name, rule }) => {
+        const src = rule ? rule.block || rule.code : '';
+        const vars = [...new Set(src.match(VARS) ?? [])];
+        return h('details', { class: 'logitem' }, [
+          h('summary', { class: 'logitem-sum' }, `${name}${rule ? '' : ' (container not read)'}`),
+          rule ? h('p', { class: 'muted' }, [`Events: ${rule.events.join(', ') || '–'} · Conditions: ${rule.conditions.join(', ') || '–'}${vars.length ? ` · Touches: ${vars.join(', ')}` : ''}${rule.block ? '' : ' · code from runtime (may be minified)'}`]) : null,
+          src ? h('pre', { class: 'launch-log' }, src) : h('p', { class: 'muted' }, 'No code found for this rule.')]);
+      })) : null,
+    launchOn() && launchSplit().byHit.has(e.event_id) ? group('launch', `Launch debug (${launchSplit().byHit.get(e.event_id).length})`, h('pre', { class: 'launch-log' }, launchSplit().byHit.get(e.event_id).map(logLine).join('\n'))) : null,
   ];
   return h('div', { class: 'hit-detail', role: 'region', 'aria-label': 'Hit details' }, notice, groups);
 }
@@ -1170,25 +1745,17 @@ chrome.storage.onChanged.addListener((ch, area) => {
     scheduleRefresh();
   }
   if (ch.health) { S.health = ch.health.newValue ?? null; renderHeader(); }
-  if (ch.settings) S.settings = { ...structuredClone(DEFAULT_SETTINGS), ...ch.settings.newValue };
+  if (ch.settings) {
+    S.settings = { ...structuredClone(DEFAULT_SETTINGS), ...ch.settings.newValue };
+    // Favorites or pins changed in the other surface (side panel / DevTools tab).
+    if (S.view === 'live' && !S.settingsOpen) rerenderView();
+  }
   if (ch.filterProfiles) S.profiles = ch.filterProfiles.newValue ?? [];
   if (ch.adobeNames) S.names = ch.adobeNames.newValue ?? null;
 });
 chrome.permissions.onAdded.addListener(() => { S.permission = true; renderHeader(); });
 chrome.permissions.onRemoved.addListener(() => { chrome.permissions.contains({ origins: ['<all_urls>'] }).then((v) => { S.permission = v; renderHeader(); }); });
 
-$('#tabs').addEventListener('click', (e) => { const t = e.target.closest('[role="tab"]'); if (t) setView(t.dataset.view); });
-$('#tabs').addEventListener('keydown', (e) => {
-  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-  const tabs = [...$('#tabs').querySelectorAll('[role="tab"]')];
-  const i = tabs.indexOf(document.activeElement);
-  if (i < 0) return;
-  const n = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
-  setView(n.dataset.view);
-  n.focus();
-});
-$('#gear').replaceChildren(icon('gear', { size: 16 }));
-$('#gear').addEventListener('click', () => { S.settingsOpen = !S.settingsOpen; S.editingProfile = null; renderAll(); });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('#popover').hidden) { e.preventDefault(); closePopover(); return; }
   if (e.key !== 'Escape' || S.expanded == null || $('#confirm').open) return;
@@ -1202,6 +1769,7 @@ document.addEventListener('keydown', (e) => {
     await loadSessions();
     await loadViewed();
     if (!loadViewState()) S.onlyMatching = profile()?.show_matching_only ?? true;
+    try { const b = JSON.parse(lsGet('aajr.baseline') ?? 'null'); if (b?.s === S.viewedId && typeof b.id === 'string') S.baseline = b.id; } catch { /* no stored baseline */ }
   } catch (e) {
     console.error('[aajr] load', e?.name, e?.message);
     S.banner = { text: 'Could not open the local recording database. Details in the console.', action: null };

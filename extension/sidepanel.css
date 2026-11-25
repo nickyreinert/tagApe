@@ -117,11 +117,8 @@ code, pre, .mono {
   gap: 6px;
 }
 
-.status-line {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-  flex-wrap: wrap;
+.hdr:empty {
+  display: none;
 }
 
 .status {
@@ -132,23 +129,40 @@ code, pre, .mono {
   color: var(--rec);
 }
 
-.session-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .controls {
   display: flex;
-  gap: 6px;
+  gap: 6px 18px;
   align-items: center;
   flex-wrap: wrap;
 }
 
-.controls .counts {
-  margin-left: auto;
+.controls .rec-btns {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.checks label {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.ftr {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.ftr:empty {
+  display: none;
+}
+
+.ftr .counts {
   display: flex;
   gap: 8px;
   align-items: center;
@@ -184,25 +198,28 @@ code, pre, .mono {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.tabs:not(:empty) {
+  padding: 4px 6px;
   border-bottom: 1px solid var(--line);
 }
 
-.tabs [role="tab"], .tabs .gear {
-  flex: 1;
+.tabs .qj {
+  padding: 3px 8px;
   border: 0;
-  border-radius: 0;
   background: none;
-  padding: 7px 4px;
-  border-bottom: 2px solid transparent;
 }
 
-.tabs .gear {
-  flex: 0 0 36px;
-}
-
-.tabs [aria-selected="true"], .tabs .gear[aria-pressed="true"] {
-  border-bottom-color: var(--accent);
+.tabs .qj[aria-current="page"] {
   font-weight: 600;
+  background: var(--soft);
+}
+
+.gear-btn {
+  margin-left: auto;
 }
 
 main {
@@ -215,29 +232,26 @@ main {
   padding: 8px 10px;
 }
 
+.sect {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
   padding: 8px 10px;
-  border-bottom: 1px solid var(--line);
   position: sticky;
   top: 0;
   background: var(--bg);
   z-index: 1;
 }
 
-.toolbar .grow {
-  flex: 1 1 120px;
+.toolbar > .sect {
+  flex: 1 0 100%;
   min-width: 0;
-}
-
-.toolbar .info {
-  flex-basis: 100%;
-  display: flex;
-  justify-content: space-between;
-  color: var(--muted);
 }
 
 ol.list {
@@ -417,6 +431,9 @@ ol.list {
 }
 
 .sep {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
   padding: 4px 10px;
   background: var(--soft);
   border-bottom: 1px solid var(--line);
@@ -630,7 +647,8 @@ textarea {
 }
 
 .toast {
-  position: absolute;
+  position: fixed;
+  z-index: 6;
   left: 10px;
   right: 10px;
   bottom: 10px;
@@ -768,12 +786,15 @@ dialog .dialog-actions {
   background: var(--soft);
 }
 
-.pin-sum {
+.pin .pin-sum {
   display: flex;
   flex-wrap: wrap;
   gap: 2px 4px;
   align-items: baseline;
   cursor: pointer;
+  text-align: left;
+  text-decoration: none;
+  color: inherit;
 }
 
 .pin-sum > .chip {
@@ -793,13 +814,6 @@ dialog .dialog-actions {
   top: 3px;
   right: 4px;
   text-decoration: none;
-}
-
-.pin-hist {
-  margin: 4px 0;
-  padding-left: 18px;
-  max-height: 140px;
-  overflow: auto;
 }
 
 .row-main,
@@ -843,30 +857,70 @@ dialog .dialog-actions {
   font-weight: 700;
 }
 
-.row.cols {
-  display: grid;
-  grid-template-columns: var(--cols, minmax(0, 50fr) minmax(0, 20fr) minmax(0, 30fr));
-  gap: 8px;
-}
-
 .row-left {
   min-width: 0;
 }
 
-.favs {
-  display: grid;
-  align-content: start;
-  justify-items: start;
-  gap: 2px;
+.row-top {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.row-top .row-main {
+  width: auto;
+  flex: none;
+}
+
+.row .row-title {
+  flex: 1;
+  width: auto;
   min-width: 0;
-  padding-left: 6px;
-  border-left: 1px dashed var(--line);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.row-sub {
+  display: grid;
+  grid-template-columns: var(--cols, minmax(0, 30fr) minmax(0, 70fr));
+  gap: 8px;
+  margin: 2px 0 0 28px;
+}
+
+.sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  align-items: baseline;
+  align-content: start;
+  min-width: 0;
   container-type: inline-size;
   position: relative;
 }
 
-.fav-val {
-  overflow-wrap: anywhere;
+.sub + .sub {
+  padding-left: 6px;
+  border-left: 1px dashed var(--line);
+}
+
+/* A click is indented under its page view; the sub-row compensates so the columns stay on the same x as every other row. */
+li.child {
+  --indent: 18px;
+
+  padding-left: var(--indent);
+}
+
+li.child .row-sub {
+  margin-left: calc(28px - var(--indent));
+}
+
+.fav-line {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 
@@ -886,8 +940,7 @@ dialog .dialog-actions {
 
 /* Narrow favorite columns: pill only, then a colored dot; the tooltip keeps name and value. */
 @container (width < 140px) {
-  .fav-val,
-  .pin-sum > :not(.chip, .pin-x) {
+  .fav-val {
     display: none;
   }
 }
@@ -897,8 +950,7 @@ dialog .dialog-actions {
     display: none;
   }
 
-  .favs .chip-btn,
-  .pin-sum > .chip {
+  .sub .chip-btn {
     width: 10px;
     height: 10px;
     padding: 0;
@@ -942,38 +994,11 @@ dialog .dialog-actions {
   font-weight: 600;
 }
 
-/* Same grid as .row.cols; the extra 4px matches the row's left source border. */
-.pinned.cols {
-  grid-template-columns: var(--cols, minmax(0, 50fr) minmax(0, 20fr) minmax(0, 30fr));
-  gap: 8px;
-  margin: 0 0 0 4px;
-}
-
-.pin-col {
-  display: grid;
-  align-content: start;
-  gap: 2px;
-  min-width: 0;
-  padding-left: 6px;
-  container-type: inline-size;
-}
-
-.pin-label {
-  align-self: start;
-  padding-top: 3px;
-  font-size: 11px;
-}
-
 /* Screenshot column (T-013): fixed width at the very right. */
-.row.shots:not(.cols) {
+.row.shots {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 56px;
   gap: 8px;
-}
-
-.row.cols.shots,
-.pinned.cols.shots {
-  grid-template-columns: var(--cols, minmax(0, 50fr) minmax(0, 20fr) minmax(0, 30fr)) 56px;
 }
 
 .shot img {
@@ -1002,4 +1027,655 @@ dialog .dialog-actions {
 .shot-preview img {
   width: 100%;
   border-radius: 3px;
+}
+
+/* Column layout: one column per hit, left to right (DevTools tab). */
+#views.h {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.frame.aside #live-list {
+  grid-column: 2;
+  grid-row: 2 / 5;
+  min-width: 0;
+}
+
+#views.h #live-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto hidden;
+}
+
+.hcols {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  width: max-content;
+}
+
+.hcol {
+  flex: none;
+  width: var(--hcol-w, 300px);
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+}
+
+.hcol.match {
+  background: var(--match);
+}
+
+.hcol-h {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.matrix td.ctr,
+dl.kv.kv-ev > dd {
+  text-align: center;
+}
+
+.hcol-h .meta .mono {
+  flex: 1;
+  text-align: center;
+}
+
+.group > .list {
+  margin-left: 10px;
+}
+
+.hcol-h .meta {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.hcol-title {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  font-weight: 600;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hcol pre {
+  max-height: none;
+}
+
+.hcol-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 5;
+  width: 6px;
+  cursor: col-resize;
+}
+
+.hcol-resize:hover {
+  background: var(--accent);
+}
+
+.hcol .hit-detail {
+  margin-left: 0;
+  border-left: 0;
+  border-bottom: 0;
+}
+
+.hsep {
+  flex: none;
+  width: 28px;
+  padding: 8px 0;
+  writing-mode: vertical-rl;
+  background: var(--soft);
+  border-right: 1px solid var(--line);
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.hsep.gap {
+  color: var(--warn);
+  background: var(--warn-bg);
+}
+
+.hcol-favs {
+  display: grid;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+/* DevTools tab: left column (header + filters) stays put while the hit columns scroll on its right. */
+.frame.aside {
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+
+.frame.aside .tabs {
+  grid-column: 1 / -1;
+}
+
+.frame.aside .ftr {
+  grid-column: 1;
+  grid-row: 4;
+  border-right: 1px solid var(--line);
+}
+
+.frame.aside .hdr {
+  grid-column: 1;
+  grid-row: 2;
+  border-right: 1px solid var(--line);
+}
+
+.frame.aside #views.h {
+  display: contents;
+}
+
+.frame.aside .toolbar {
+  grid-column: 1;
+  grid-row: 3;
+  flex-flow: column nowrap;
+  align-items: stretch;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  border-bottom: 0;
+}
+
+.frame.aside .toolbar > * {
+  flex: none;
+  min-width: 0;
+}
+
+.pill-link {
+  cursor: pointer;
+}
+
+.pill-link:hover {
+  outline: 1px solid currentcolor;
+}
+
+.pill-tip {
+  position: fixed;
+  z-index: 5;
+  display: grid;
+  gap: 2px;
+  max-width: min(90vw, 380px);
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 30%);
+  pointer-events: none;
+}
+
+.tip-row {
+  overflow-wrap: anywhere;
+}
+
+.hid-toggle {
+  margin-left: 4px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.hid-toggle[aria-pressed="true"] {
+  background: var(--soft);
+}
+
+.is-hidden {
+  opacity: 0.55;
+}
+
+/* Row layout: empty space below the list, so autoscroll keeps the latest hit around the middle of the view, not at the very bottom. */
+#views:not(.h) #live-list {
+  padding-bottom: 50vh;
+}
+
+/* Click position on a screenshot. */
+.shot,
+.shot-big {
+  position: relative;
+}
+
+.click-mark {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border: 2px solid #ff1744;
+  border-radius: 50%;
+  background: rgb(255 23 68 / 25%);
+  box-shadow: 0 0 0 2px #fff, 0 0 8px 3px rgb(255 23 68 / 85%);
+  pointer-events: none;
+}
+
+.shot-preview .click-mark {
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  border-width: 3px;
+}
+
+.seg-btns {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.seg-btns button[aria-pressed="true"] {
+  background: var(--soft);
+  border-color: var(--accent);
+}
+
+/* Compare matrix: variables as rows, hits as columns; sticky label column and header. */
+#views.h #live-list.mx {
+  overflow: auto;
+}
+
+.matrix {
+  width: calc(170px + var(--mx-cols, 0) * var(--mx-col-w, 150px) + var(--mx-runs, 0) * 64px);
+  table-layout: fixed;
+
+  --diff-bg: #ffe3b8;
+  --diff-fg: #5a3300;
+
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+@media (prefers-color-scheme: dark) {
+  .matrix {
+    --diff-bg: #4a3410;
+    --diff-fg: #ffd9a0;
+  }
+}
+
+.matrix col.mx-labelw {
+  width: 170px;
+}
+
+.matrix col.mx-colw {
+  width: var(--mx-col-w, 150px);
+}
+
+.matrix col.mx-runw {
+  width: 64px;
+}
+
+#live-list.mx-resizing {
+  cursor: col-resize;
+}
+
+.matrix th.mx-col,
+.matrix th.mx-page {
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.matrix th,
+.matrix td {
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  text-align: left;
+  font-weight: 400;
+  vertical-align: top;
+}
+
+.matrix td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.matrix thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
+}
+
+.matrix thead tr + tr th {
+  top: 29px;
+}
+
+.matrix .mx-label,
+.matrix .mx-corner {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 170px;
+  background: var(--bg);
+}
+
+.matrix .mx-corner {
+  z-index: 3;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.mx-h {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.mx-time {
+  text-align: center;
+}
+
+.mx-modes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+
+.mx-modes[hidden] {
+  display: none;
+}
+
+.mx-title {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.mx-col.base {
+  box-shadow: inset 0 -3px 0 var(--accent);
+}
+
+.mx-col.before,
+.matrix td.none {
+  color: var(--muted);
+}
+
+.base-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.matrix td.base {
+  background: var(--soft);
+}
+
+.matrix td.diff {
+  background: var(--diff-bg);
+  color: var(--diff-fg);
+  font-weight: 600;
+}
+
+.matrix tr.changed .mx-label {
+  box-shadow: inset 4px 0 0 var(--src-am);
+}
+
+.matrix .mx-grp th {
+  background: var(--soft);
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+
+.matrix .mx-sec th {
+  border-top: 3px solid var(--accent);
+  background: var(--bg);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+/* Left-to-right layouts: empty space after the last column, so autoscroll keeps the latest hit around the middle (like the 50vh below the rows). */
+.hcols,
+.mx-wrap {
+  padding-right: 50%;
+}
+
+.mx-wrap {
+  width: max-content;
+  padding-bottom: 50vh;
+}
+
+/* The group and section titles span all columns, so the cell cannot stick; the text inside does. */
+.mx-stick {
+  position: sticky;
+  left: 8px;
+  display: inline-block;
+}
+
+button.mx-fold {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+
+/* Page spans: a title bar over a page view and its clicks; a thicker border where a new page view starts. */
+.matrix .mx-page {
+  height: 28px;
+  background: var(--soft);
+  font-size: 12px;
+}
+
+.matrix .pv {
+  border-left: 3px solid var(--accent);
+}
+
+.page-title {
+  display: inline-block;
+  max-width: 60vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.hpage {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.hpage.pv {
+  border-left: 3px solid var(--accent);
+}
+
+.hpage-h {
+  flex: none;
+  width: 0;
+  min-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 2px 8px;
+  background: var(--soft);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.hpage-cols {
+  display: flex;
+  flex: 1;
+  align-items: stretch;
+  min-height: 0;
+}
+
+/* Very light tint for page view hits (clicks stay plain). */
+.matrix th.isp,
+.matrix td.isp:not(.diff),
+.hcol.isp:not(.match),
+.hcol.isp:not(.match) .hcol-h {
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg));
+}
+
+.matrix tr.favorite > th,
+.matrix tr.favorite > td:not(.diff) {
+  background: color-mix(in srgb, var(--accent) 15%, var(--bg));
+}
+
+.logrow {
+  padding-left: 18px;
+  list-style: none;
+}
+
+.logitem-sum {
+  padding: 4px 8px;
+  background: var(--soft);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+pre.launch-log {
+  max-height: none;
+  margin: 4px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
+.nonpage-run {
+  padding-left: 18px;
+  list-style: none;
+}
+
+.run-toggle {
+  display: inline-flex;
+  gap: 2px;
+  align-items: center;
+  padding: 6px 8px;
+  background: var(--soft);
+  text-align: left;
+}
+
+.run-columns {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  min-height: 0;
+}
+
+.run-columns > .run-toggle {
+  align-self: flex-start;
+  width: auto;
+  margin: 4px;
+}
+
+.matrix .mx-run {
+  background: var(--soft);
+  color: var(--muted);
+}
+
+/* Column layout: screenshot on top of the column; tab separators. */
+.hcol-shot {
+  padding: 6px 8px 0;
+}
+
+.hcol-shot .shot img {
+  width: 100%;
+}
+
+.hsep.tabhead.bare {
+  width: 3px;
+  padding: 0;
+  background: var(--accent);
+}
+
+.hsep.tabhead {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+/* Matrix cell tooltip: history rows with the sub values in aligned columns. */
+.tip-grid {
+  display: grid;
+  gap: 2px 14px;
+  align-items: baseline;
+  max-width: 100%;
+}
+
+.tip-part.cur {
+  font-weight: 700;
+}
+
+.tip-part.diff {
+  background: var(--diff-bg, #ffe3b8);
+  color: var(--diff-fg, #5a3300);
+  border-radius: 3px;
+}
+
+.pill-tip.wide {
+  max-width: 92vw;
+}
+
+.tip-part {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mx-star {
+  margin-left: 4px;
+}
+
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.filters select {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.filters .search {
+  flex: 1 0 100%;
+}
+
+.frame.aside .filters {
+  flex-flow: column nowrap;
+}
+
+.frame.aside .filters > * {
+  flex: none;
+}
+
+.toolbar > .sect:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.sect > summary:first-of-type {
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mx-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  align-items: center;
 }

@@ -82,11 +82,16 @@ Event inspector (opens on Enter/click):
 ### Live
 - Newest at the bottom with auto-scroll; auto-scroll pauses when the user scrolls up (`Jump to latest` button appears).
 - Row: time (ms), tab badge, source, hit type, page name, event names, parse warning.
+- In matrix view, when Page URL is the selected title, show it in the page-span header only, not again under each hit timestamp.
 - Filter bar: profile select, `only matching` toggle (else highlight), ad-hoc event search, `Clear`.
+- The trash action permanently deletes the viewed recording's hits and related data after confirmation, without deleting the recording or stopping capture. It works in every layout, including while recording; success and failure toasts stay above sticky content.
+- Pinned variables always show the latest value set in the matching hits (including empty values), not a value count or expandable list. Hover, focus or click shows the existing matrix-style value history; hits that do not set the variable do not replace its latest value.
+- In the matrix only, favorite variable/event rows have a tinted background and a star by their label. Pins alone do not highlight rows; changed cells retain their comparison color.
 
 ### Grouping (in Live, ADR-0011)
 - Group toggle in the Live toolbar: `Merged` | `By tab` | `By page`. Navigation boundaries as separator rows (`page load` / `SPA route`), pauses and worker restarts as gap rows, time delta to the previous hit per row. Cross-tab order implies no causality.
 - Funnels were removed; journey breakpoints (T-012) split a recording into journeys instead.
+- Reviewed T-022 structure: `[Grouping ▾] [☑ Collapse Non-Page View Events]`. The checkbox defaults off and persists when changing layouts or reopening the viewer. In all three layouts, each consecutive run of non-page-view hits becomes an expandable `N non-page-view events` group, including before the first page view. Tab changes and visible navigation/journey/gap boundaries break runs. Group expansion survives incoming hits and layout changes when the run's first hit is unchanged. This is presentation only: counts, filtering, pinned history and exports still include collapsed hits. In the matrix a collapsed run occupies one summary column; expanding reveals its hit columns.
 
 ### Sessions
 - List: name, start, duration, hits, tabs, status. Actions per row: Open (read-only view in Live), Rename, Export JSON, Export CSV, Delete (confirm with name and hit count).
