@@ -19,3 +19,4 @@ dist/
 # yaw:sessions
 .yaw/sessions/
 # /yaw:sessions
+.DS_Store
