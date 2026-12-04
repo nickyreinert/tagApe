@@ -92,6 +92,7 @@ async function browserChecks() {
     await import('/extension/sidepanel.js');
     await until(() => document.querySelectorAll('.row').length === 6);
     const checkbox = () => [...document.querySelectorAll('.toolbar label')].find((el) => el.textContent.includes('Collapse Non-Page View Events')).querySelector('input');
+    const deleteHits = () => document.querySelector('#hdr button[aria-label^="Delete all hits"]');
     checkbox().click();
     assert(document.querySelectorAll('.row').length === 2, 'Rows retain page views and collapse all non-page-view types');
     assert(document.querySelectorAll('.run-toggle').length === 3, 'Runs include leading events and separate tabs');
@@ -133,12 +134,12 @@ async function browserChecks() {
     assert(!missing.ok && (await bySession('events', active)).length === 7, 'Missing session ID is rejected without deleting data');
     const unknown = await chrome.runtime.sendMessage({ cmd: 'clear', session_id: 'missing' });
     assert(!unknown.ok && (await bySession('events', other)).length === 1, 'Unknown session is rejected and other recordings are preserved');
-    document.querySelector('[aria-label="Delete all hits"]').click();
+    deleteHits().click();
     await until(() => document.querySelector('#confirm').open);
     document.querySelector('#confirm-cancel').click();
     assert((await bySession('events', active)).length === 7, 'Cancel leaves hits intact');
     layout('Compare: variables as rows, hits as columns');
-    document.querySelector('[aria-label="Delete all hits"]').click();
+    deleteHits().click();
     await until(() => document.querySelector('#confirm').open);
     document.querySelector('#confirm-ok').click();
     await until(() => document.querySelector('#toast').textContent === 'Hits deleted.');
@@ -162,6 +163,9 @@ async function browserChecks() {
     await chrome.runtime.sendMessage({ type: 'changed', session_id: active });
     await until(() => document.querySelector('.matrix'));
     const toast = document.querySelector('#toast');
+    // Keep the overlap inside the matrix even when the recording footer wraps.
+    const listBottom = document.querySelector('#live-list').getBoundingClientRect().bottom;
+    toast.style.bottom = `${innerHeight - listBottom + 4}px`;
     toast.hidden = false;
     toast.textContent = 'Could not delete: regression fixture message';
     const rect = toast.getBoundingClientRect();
@@ -169,26 +173,92 @@ async function browserChecks() {
     assert(document.elementFromPoint(rect.left + 15, rect.top + 10)?.closest('.mx-label'), 'Toast test point overlaps the sticky matrix label column');
     toast.hidden = false;
     assert(document.elementFromPoint(rect.left + 15, rect.top + 10) === toast, 'Toast renders above sticky matrix labels');
+    toast.style.removeProperty('bottom');
+    toast.hidden = true;
+
+    layout('One column per hit, left to right');
+    document.querySelector('#live-list').scrollLeft = 0;
+    const summary = document.querySelector('.hcol .grp > summary');
+    const summaryRect = summary.getBoundingClientRect();
+    const x = summaryRect.left + summaryRect.width / 2;
+    const y = summaryRect.top + summaryRect.height / 2;
+    assert(document.elementFromPoint(x, y)?.closest('summary') === summary, 'Toast test point overlaps a column detail summary');
+    toast.style.top = `${y - 10}px`;
+    toast.style.bottom = 'auto';
+    toast.hidden = false;
+    assert(document.elementFromPoint(x, y) === toast, 'Toast renders above sticky column details');
+    toast.style.removeProperty('top');
+    toast.style.removeProperty('bottom');
+
+    layout('Compare: variables as rows, hits as columns');
     const send = chrome.runtime.sendMessage;
     chrome.runtime.sendMessage = (msg) => msg.cmd === 'clear' ? Promise.resolve({ ok: false, error: 'Unknown command clear' }) : send(msg);
-    await until(() => !document.querySelector('[aria-label="Delete all hits"]').disabled);
-    document.querySelector('[aria-label="Delete all hits"]').click();
+    await until(() => !deleteHits().disabled);
+    deleteHits().click();
     await until(() => document.querySelector('#confirm').open);
     document.querySelector('#confirm-ok').click();
     await until(() => toast.textContent.includes('reload the extension'));
     assert(!toast.hidden && (await bySession('events', active)).length === 1, 'Outdated worker returns actionable reload guidance without deleting data');
     chrome.runtime.sendMessage = send;
+
+    await run(['events', 'navigations', 'sessions'], 'readwrite', async (t) => {
+      for (const [i, tab] of [[10, 'tab-a'], [12, 'tab-a'], [14, 'tab-a'], [16, 'tab-a'], [18, 'tab-b']]) {
+        t.objectStore('events').put(hit(i, 'link_custom', 'boundary', tab));
+      }
+      t.objectStore('navigations').put({
+        navigation_id: 'route', session_id: active, tab_id: 'tab-a', started_at: start + 11, kind: 'history', url: 'https://example.test/next',
+      });
+      const session = await req(t.objectStore('sessions').get(active));
+      session.pauses = [{ from: start + 13, to: start + 13 }];
+      session.journeys = [{ journey_id: 'journey', name: 'Journey', from: start + 15, to: null }];
+      t.objectStore('sessions').put(session);
+    });
+    await chrome.runtime.sendMessage({ type: 'changed', session_id: active });
+    const runs = () => [...document.querySelectorAll('.run-toggle')].map((button) => button.dataset.run);
+    await until(() => runs().length === 5);
+    const matrixRuns = runs();
+    layout('One column per hit, left to right');
+    assert(runs().join() === matrixRuns.join(), 'Columns and matrix preserve navigation, pause, journey and tab boundaries');
+    layout('One row per hit');
+    assert(runs().join() === matrixRuns.join(), 'Rows use the same run boundaries as columns and matrix');
+
+    const seedHit = (session_id, i) => run(['events'], 'readwrite', (t) => {
+      t.objectStore('events').put({ ...hit(i, 'page_view', 'clear target'), session_id });
+    });
+    const { session_id: viewed } = await command({ cmd: 'start' });
+    await seedHit(viewed, 30);
+    await until(() => document.querySelector('.viewing button'));
+    document.querySelector('.viewing button').click();
+    await until(() => document.querySelector('.row[data-id="hit-30"]') && !deleteHits().disabled);
+    deleteHits().click();
+    await until(() => document.querySelector('#confirm').open);
+    const { session_id: replacement } = await command({ cmd: 'start' });
+    await seedHit(replacement, 31);
+    await chrome.runtime.sendMessage({ type: 'changed', session_id: replacement });
+    await until(() => document.querySelector('.viewing button'));
+    document.querySelector('.viewing button').click();
+    await until(() => document.querySelector('.row[data-id="hit-31"]'));
+    document.querySelector('#confirm-ok').click();
+    await until(async () => (await bySession('events', viewed)).length === 0);
+    assert((await bySession('events', replacement)).length === 1, 'Confirmation deletes the original recording’s hits after the view changes');
     window.liveCheck.status = 'passed';
   } catch (error) {
+    document.querySelector('dialog[open]')?.close();
     window.liveCheck.status = 'failed';
     window.liveCheck.error = error.stack;
     console.error(error);
   }
+  const summary = document.createElement('h1');
+  summary.textContent = window.liveCheck.status === 'passed'
+    ? `Live checks passed (${results.length} assertions)`
+    : `Live checks failed after ${results.length} assertions: ${window.liveCheck.error.split('\n')[0]}`;
   const output = document.createElement('pre');
   output.id = 'test-results';
-  output.style.cssText = 'position:fixed;inset:10px;overflow:auto;z-index:100;background:#fff;color:#111;padding:12px';
   output.textContent = JSON.stringify(window.liveCheck, null, 2);
-  document.body.append(output);
+  const report = document.createElement('section');
+  report.style.cssText = 'position:fixed;inset:10px;overflow:auto;z-index:100;background:#fff;color:#111;padding:12px';
+  report.append(summary, output);
+  document.body.append(report);
 }
 
 const root = new URL('../', import.meta.url);

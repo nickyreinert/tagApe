@@ -245,8 +245,7 @@ function renderHeader() {
           h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('xdm') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('xdm'), 1) : h.includes('xdm') || h.push('xdm'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' XDM'),
           h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('raw') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('raw'), 1) : h.includes('raw') || h.push('raw'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Raw request'))),
       h('label', { title: 'Show the page load and SPA route rows between hits' }, h('input', { type: 'checkbox', checked: S.navRows, onchange: (e) => { S.navRows = e.target.checked; lsSet('aajr.navrows', S.navRows ? null : '0'); renderLiveList(); } }), ' Navigation rows'),
-      S.horizontal && !S.matrix ? h('label', { title: 'Show the tab name on the separator between tabs; off leaves a thick line' }, h('input', { type: 'checkbox', checked: S.tabLabels, onchange: (e) => { S.tabLabels = e.target.checked; lsSet('aajr.tablabels', S.tabLabels ? null : '0'); renderLiveList(); } }), ' Tab labels') : null,
-      h('label', {}, h('input', { type: 'checkbox', checked: S.collapseNonPage, onchange: (e) => { S.collapseNonPage = e.target.checked; renderLiveList(); } }), ' Collapse Non-Page View Events')),
+      S.horizontal && !S.matrix ? h('label', { title: 'Show the tab name on the separator between tabs; off leaves a thick line' }, h('input', { type: 'checkbox', checked: S.tabLabels, onchange: (e) => { S.tabLabels = e.target.checked; lsSet('aajr.tablabels', S.tabLabels ? null : '0'); renderLiveList(); } }), ' Tab labels') : null),
       S.horizontal && S.matrix ? mxOptions() : null),
     live && viewing,
     ...banners.map((b) => h('div', { class: 'banner error', role: 'alert' }, h('span', {}, b.text),
@@ -606,26 +605,24 @@ function fillHostSelects() {
   }
 }
 // Collapse presentation only; filters, pinned history and exports still use every matching hit.
-function eventRuns(entries, { merge = false, single = false } = {}) {
+function eventRuns(entries) {
   if (!S.collapseNonPage) return entries;
   const out = [];
   let run = null;
   for (const x of entries) {
-    // Separators (gaps, SPA routes) do not split a run of clicks.
-    if (run && (x.type === 'gap' || x.type === 'nav' || x.type === 'log')) { out.push(x); continue; }
+    if (x.type === 'nav' && !S.navRows) continue;
     if (x.type !== 'event' || x.e.hit_type === 'page_view') {
       run = null;
       out.push(x);
       continue;
     }
-    if (!run || (!merge && run.tab !== x.tab)) {
+    if (!run || run.tab !== x.tab) {
       run = { type: 'nonpage', key: `${S.viewedId}:${x.e.event_id}`, tab: x.tab, items: [] };
       out.push(run);
     }
     run.items.push(x);
   }
-  // A run of one hit is shown as the hit itself, except in the row layout where clicks sit under their page view.
-  return single ? out : out.map((x) => x.type === 'nonpage' && x.items.length === 1 ? x.items[0] : x);
+  return out;
 }
 const runOpen = (run) => S.openRuns?.has(run.key) ?? false;
 function runToggle(run, compact = false) {
@@ -691,7 +688,7 @@ function placeHandles() {
 function matrixView(items) {
   const evs = items.map(({ e }) => e);
   const indices = new Map(evs.map((e, i) => [e.event_id, i]));
-  const columns = eventRuns(liveEntries(items).filter((x) => x.type === 'event'), { merge: true }).filter((x) => x.type === 'event' || x.type === 'nonpage')
+  const columns = eventRuns(liveEntries(items)).filter((x) => x.type === 'event' || x.type === 'nonpage')
     .flatMap((x) => x.type === 'nonpage' ? [{ run: x, e: x.items[0].e }, ...(runOpen(x) ? x.items : [])] : [x]);
   const bi = evs.findIndex((e) => e.event_id === S.baseline);
   const base = bi < 0 ? null : evs[bi];
@@ -810,7 +807,7 @@ function horizontalList(entries, highlight) {
     }
     entries = order.flatMap((id) => { const t = S.tabs.get(id) ?? NO_TAB; return [{ type: 'tabhead', label: `${t.badge} · ${t.title}` }, ...by.get(id)]; });
   }
-  for (const x of eventRuns(entries, { merge: true })) {
+  for (const x of eventRuns(entries)) {
     if (x.type === 'tabhead') { pages.push({ first: null, pv: false, kids: [h('div', { class: 'hsep tabhead' + (S.tabLabels ? '' : ' bare'), title: x.label, role: 'separator', 'aria-label': x.label }, S.tabLabels ? x.label : null)] }); cur = null; continue; }
     const isHit = x.type === 'event';
     if ((isHit || x.type === 'nonpage') && (!cur || (isHit && x.e.hit_type === 'page_view'))) { cur = { first: isHit ? x.e : x.items[0].e, pv: pages.length > 0 && isHit && x.e.hit_type === 'page_view', kids: [] }; pages.push(cur); }
@@ -840,10 +837,11 @@ function horizontalList(entries, highlight) {
 }
 // Deletes the viewed session's hits for good; an active recording keeps running.
 async function clearHits() {
-  if (!S.session || !S.events.length) return;
-  if (!(await confirmDialog(`Delete all ${S.events.length} hits of "${S.session.name}" from this browser? This cannot be undone.`, 'Delete'))) return;
+  const session = S.session;
+  if (!session || !S.events.length) return;
+  if (!(await confirmDialog(`Delete all ${S.events.length} hits of "${session.name}" from this browser? This cannot be undone.`, 'Delete'))) return;
   try {
-    await send({ cmd: 'clear', session_id: S.session.session_id });
+    await send({ cmd: 'clear', session_id: session.session_id });
     toast('Hits deleted.');
     await refresh();
   } catch (e) {
@@ -897,10 +895,11 @@ function renderLive() {
     h('option', { value: '' }, 'All call types'), Object.entries(CALL_TYPES).map(([v, [label]]) => h('option', { value: v, selected: v === S.callType }, label)));
   const seg = h('select', { 'aria-label': 'Group by', onchange: (e) => { S.journeyGroup = e.target.value; renderLiveList(); } },
     (S.horizontal ? [['merged', 'No grouping'], ['tab', 'Group by tab']] : [['merged', 'No grouping'], ['journey', 'Group by journey'], ['tab', 'Group by tab'], ['page', 'Group by page']]).map(([v, l]) => h('option', { value: v, selected: S.journeyGroup === v }, l)));
+  const collapse = h('label', {}, h('input', { type: 'checkbox', checked: S.collapseNonPage, onchange: (e) => { S.collapseNonPage = e.target.checked; renderLiveList(); } }), ' Collapse Non-Page View Events');
   // Profile select only when profiles exist (T-008); they are managed in Settings.
   const hasProfiles = S.profiles.length > 0;
   views.replaceChildren(h('div', { class: 'toolbar' },
-    sect('filters', 'Filters', h('div', { class: 'filters' }, hasProfiles ? sel : null, hasProfiles ? only : null, pageSel, serverSel, typeSel, journeySel, seg, search)),
+    sect('filters', 'Filters', h('div', { class: 'filters' }, hasProfiles ? sel : null, hasProfiles ? only : null, pageSel, serverSel, typeSel, journeySel, seg, collapse, search)),
     sect('pinned', 'Pinned', h('div', { class: 'pinned', id: 'pinned' }))), h('div', { id: 'live-list', onkeydown: listKeys }));
   views.classList.toggle('h', S.horizontal);
   // DevTools tab: header and filters stack in a fixed column on the left, the hit columns scroll to its right.
@@ -1167,7 +1166,7 @@ function groupSection(key, title, ...lists) {
 function groupedLists(entries, highlight) {
   const listOf = (items, inTab, collapse = true, previous = null) => {
     let prev = previous;
-    return h('ol', { class: 'list' }, (collapse ? eventRuns(items, { single: true }) : items).map((x) => {
+    return h('ol', { class: 'list' }, (collapse ? eventRuns(items) : items).map((x) => {
       if (x.type === 'nonpage') {
         const children = runOpen(x) ? listOf(x.items, inTab, false, prev) : null;
         prev = x.items.at(-1).ts;

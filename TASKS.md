@@ -15,13 +15,6 @@
   - 2026-11-02 Curl parser, dimensions/metrics fetch from inferred API base, names shown next to variables (toggle), token in storage.session
   - 2026-11-02 Parked by user: endpoint probing in place, untested against Adobe
 
-### T-022 Fix hit deletion and toast layering; collapse non-page-view runs in all layouts; highlight favorite matrix rows and show latest pinned values with history — in progress (95 %)
-- **Priority:** P2
-- **Model / effort:** opus · effort: high
-- **Resume point:** Reload installed extension and reopen panel for user verification. Resolve pre-existing YAW hook drift with user approval, rerun just check, then mark T-022 done.
-- **Journal:**
-  - 2026-11-18 Implemented persistent non-page-view run collapse in rows/columns/matrix, favorite-only matrix highlighting, latest pinned values with accessible existing history tooltip, toast stacking and stale-worker guidance. Hardened existing clear handler storage validation; verified active/stopped clearing and capture afterward. ADR-0015 records confirmed display rules; no prior decision matched. Reviewed changes; 31 browser regression assertions pass at 1440x900 light and 360x740 dark. just check passes lint, manifest, parser, audit, decisions and map gates but is blocked by pre-existing .yaw/bin/yaw-hook drift; unrelated changes preserved.
-
 ## Backlog
 
 ## Done → TASKS.archive.md

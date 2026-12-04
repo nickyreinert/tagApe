@@ -648,7 +648,7 @@ textarea {
 
 .toast {
   position: fixed;
-  z-index: 6;
+  z-index: 11;
   left: 10px;
   right: 10px;
   bottom: 10px;
@@ -751,11 +751,6 @@ dialog .dialog-actions {
 }
 
 /* Prevent nested details from also being sticky */
-.grp .grp > summary {
-  position: static;
-}
-
-/* Also prevent other nested details from being sticky */
 .grp details > summary {
   position: static;
 }
@@ -1789,14 +1784,6 @@ pre.launch-log.in-modal {
 
 .var-detail-modal summary:hover {
   color: var(--accent);
-}
-
-pre.launch-log.in-modal {
-  max-height: none;
-  margin: 4px 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-size: 11px;
 }
 
 .nonpage-run {
