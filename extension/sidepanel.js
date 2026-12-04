@@ -236,7 +236,7 @@ function renderHeader() {
       h('label', { title: 'Switch Adobe Launch debug mode on in the page and show its messages with each hit (window and details: Settings > Adobe Launch)' },
         h('input', { type: 'checkbox', checked: !!S.settings.launch_debug, onchange: (e) => saveSettings({ launch_debug: e.target.checked }).then(rerenderView) }), ' Launch debug'),
       h('details', { class: 'sub', open: true }, h('summary', {}, 'Show in hit details:'),
-        h('div', { class: 'checks grid' },
+        h('div', { class: 'checks' },
           h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('overview') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('overview'), 1) : h.includes('overview') || h.push('overview'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Overview'),
           h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('events') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('events'), 1) : h.includes('events') || h.push('events'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Events'),
           h('label', {}, h('input', { type: 'checkbox', checked: !(S.settings.hide_detail_sections?.includes('variables') ?? false), onchange: (e) => { const h = S.settings.hide_detail_sections ?? []; e.target.checked ? h.splice(h.indexOf('variables'), 1) : h.includes('variables') || h.push('variables'); saveSettings({ hide_detail_sections: h }).then(rerenderView); } }), ' Variables'),
@@ -750,7 +750,7 @@ function matrixView(items) {
           ...(S.mxCollapsed.has(grpKey) ? [] : group).map((r) => {
             const fav = (S.settings.favorites ?? []).includes(pinKey(r.kind, r.name));
             return h('tr', { class: [r.changed && 'changed', fav && 'favorite'].filter(Boolean).join(' ') },
-              h('th', { class: 'mx-label' }, varChip(r.kind, r.name), fav ? h('span', { class: 'mx-star', title: 'Favorite', 'aria-label': 'Favorite' }, icon('star', { filled: true, size: 12 })) : null, nameTag(r.kind, r.name)),
+              h('th', { class: 'mx-label' }, varChip(r.kind, r.name), nameTag(r.kind, r.name), fav ? h('span', { class: 'mx-star', title: 'Favorite', 'aria-label': 'Favorite' }, icon('star', { filled: true, size: 12 })) : null),
               columns.map(({ e, run }, ci) => {
                 if (run) return h('td', { class: 'mx-run', 'aria-label': `${run.items.length} grouped non-page-view events` }, '…');
                 const i = indices.get(e.event_id), v = r.cells[i];
@@ -1043,7 +1043,39 @@ function launchRules(msgs, tab) {
   const box = boxes.findLast((l) => l.tab_id === tab) ?? boxes.at(-1);
   return names.map((name) => ({ name, rule: box?.rules.find((r) => r.name === name) }));
 }
+// Find which rules set a given variable (eVar12, prop5, etc).
+function rulesSettingVar(varName, tab) {
+  const boxes = (S.logs ?? []).filter((l) => l.kind === 'container');
+  const box = boxes.findLast((l) => l.tab_id === tab) ?? boxes.at(-1);
+  if (!box?.rules) return [];
+  const pattern = new RegExp(`\\b(?:_satellite\\.setVar\\s*\\(\\s*['"${varName}['"]|setVar\\s*\\(['"${varName}['"]|\\b${varName}\\s*[:=]|_satellite\\.eVar\\[['"]${varName}['"]|\\b(?:s|t|_satellite\\.eVar|\\.${varName}))`, 'i');
+  return box.rules.filter((r) => {
+    const src = r.block || r.code;
+    return src && pattern.test(src);
+  });
+}
 const VARS = /\b(eVar\d+|prop\d+|event\d+|list\d+|hier\d+|pageName|channel|campaign|purchaseID|server|state|zip|products|events|pageType)\b/g;
+// Modal für Variable-Details mit Rules, die sie setzen
+let varDetailModal = null;
+function showVarDetails(varName, tab) {
+  const rules = rulesSettingVar(varName, tab);
+  if (!rules.length) {
+    alert(`No Launch rules found that set ${varName}`);
+    return;
+  }
+  const content = h('div', { class: 'var-detail-modal' },
+    h('div', { class: 'modal-header' }, h('h3', {}, `Tracking ${varName}`), h('button', { type: 'button', onclick: () => varDetailModal?.remove() }, '✕')),
+    h('div', { class: 'modal-body' },
+      h('p', { class: 'muted' }, `Found in ${rules.length} rule${rules.length !== 1 ? 's' : ''} that set this variable:`),
+      rules.map((rule) => h('details', { class: 'var-rule', open: true }, [
+        h('summary', {}, rule.name),
+        h('dl', { class: 'kv' },
+          [['Events', rule.events?.join(', ') || '–'], ['Conditions', rule.conditions?.join(', ') || '–']].map((row) => [h('dt', {}, row[0]), h('dd', {}, row[1])])),
+        rule.block || rule.code ? h('pre', { class: 'launch-log' }, rule.block || rule.code) : h('p', { class: 'muted' }, 'No code found.'),
+      ]))));
+  varDetailModal = h('div', { class: 'modal-overlay', onclick: (e) => e.target === varDetailModal && varDetailModal.remove() }, content);
+  document.body.append(varDetailModal);
+}
 const launchOrphans = () => (launchOn() ? launchSplit().items : []);
 function liveEntries(items) {
   if (!items.length) return [];
@@ -1081,9 +1113,40 @@ function collapseNavs(entries) {
   return out.filter(Boolean);
 }
 const logLine = (m) => `${fmtShort(m.timestamp)} ${m.level === 'log' ? '' : `${m.level} `}${m.text}`;
+function logItem(m, search, levelFilter) {
+  if (search && !m.text.toLowerCase().includes(search.toLowerCase())) return null;
+  if (levelFilter && m.level !== levelFilter) return null;
+  let text = m.text, json = null;
+  try { json = JSON.parse(m.text); text = null; } catch { /* not json */ }
+  const icon = m.level === 'log' ? '○' : m.level === 'debug' ? '→' : m.level === 'info' ? 'ⓘ' : m.level === 'warn' ? '⚠' : '✕';
+  return h('div', { class: 'log-item log-' + m.level },
+    h('span', { class: 'log-time' }, fmtShort(m.timestamp)),
+    h('span', { class: 'log-level', title: m.level }, icon),
+    h('div', { class: 'log-content' }, json ? h('code', {}, JSON.stringify(json, null, 2)) : h('span', {}, text)));
+}
 function logRow(x) {
-  const d = h('details', { class: 'logitem' }, h('summary', { class: 'logitem-sum' }, `Launch log · ${x.items.length} message${x.items.length === 1 ? '' : 's'} · ${fmtShort(x.ts)} `, h('span', { class: 'muted' }, x.items[0].text)),
-    h('pre', { class: 'launch-log' }, x.items.map(logLine).join('\n')));
+  let searchQ = '', levelF = '';
+  const container = h('div', { class: 'log-items' }, x.items.map((m) => logItem(m, '', '')));
+  const refreshFilter = () => {
+    container.replaceChildren(...x.items.filter((m) => logItem(m, searchQ, levelF)).map((m) => logItem(m, searchQ, levelF)));
+  };
+  const input = h('input', { type: 'text', placeholder: 'Search logs...', onkeyup: (e) => {
+    searchQ = e.target.value.toLowerCase();
+    refreshFilter();
+  } });
+  const levels = ['log', 'debug', 'info', 'warn', 'error'];
+  const levelCounts = Object.fromEntries(levels.map((lvl) => [lvl, x.items.filter((m) => m.level === lvl).length]));
+  const levelButtons = levels.map((lvl) => {
+    const btn = h('button', { type: 'button', class: 'log-level-btn', title: lvl, onclick: () => {
+      levelF = levelF === lvl ? '' : lvl;
+      btn.classList.toggle('active', levelF === lvl);
+      refreshFilter();
+    } }, lvl === 'log' ? '○' : lvl === 'debug' ? '→' : lvl === 'info' ? 'ⓘ' : lvl === 'warn' ? '⚠' : '✕', ` ${levelCounts[lvl]}`);
+    return btn;
+  });
+  const d = h('details', { class: 'logitem' }, h('summary', { class: 'logitem-sum' }, `Launch log · ${x.items.length} message${x.items.length === 1 ? '' : 's'} · ${fmtShort(x.ts)}`),
+    h('div', { class: 'log-search' }, h('div', { class: 'log-search-input' }, input), h('div', { class: 'log-level-filter' }, levelButtons)),
+    container);
   return h('li', { class: 'logrow' }, d);
 }
 function gapRow(g) {
@@ -1503,12 +1566,16 @@ function openPopover(anchor, kind, name) {
   const pop = $('#popover');
   const pinned = (S.settings.pinned ?? []).includes(pinKey(kind, name));
   const fav = (S.settings.favorites ?? []).includes(pinKey(kind, name));
+  const e = anchor.closest('[data-id]');
+  const tabId = e?.closest('section')?.id.replace('hit-', '') || null;
+  const hasLaunch = launchOn() && tabId && (kind === 'evar' || kind === 'prop') && rulesSettingVar(name, tabId).length > 0;
   pop.replaceChildren(
     h('div', {}, chip(kind, name), ' ', h('span', { class: 'muted' }, nameOf(kind, name) ?? KIND_LABEL[kind])),
     h('div', { class: 'actions' },
       h('button', { type: 'button', onclick: () => { closePopover(); togglePin(kind, name).then(() => toast(pinned ? `${name} unpinned.` : `${name} pinned to the top of Live.`)); } }, icon('pin'), pinned ? ' Unpin' : ' Pin'),
       h('button', { type: 'button', onclick: () => { closePopover(); toggleFav(kind, name).then(() => toast(fav ? `${name} removed from favorites.` : `${name} now shown on every hit.`)); } }, icon('star', { filled: fav }), fav ? ' Unfav' : ' Fav'),
       h('button', { type: 'button', title: 'Hide this from the expanded lists (still counted). Click "(n hidden)" at the section header to show it again.', onclick: () => { closePopover(); toggleHidden(kind, name).then(() => toast(isHidden(kind, name) ? `${name} hidden.` : `${name} visible again.`)); } }, icon(isHidden(kind, name) ? 'view' : 'eye-off'), isHidden(kind, name) ? ' Unhide' : ' Hide'),
+      hasLaunch ? h('button', { type: 'button', onclick: () => { closePopover(); showVarDetails(name, tabId); } }, icon('link-external'), ' Trace') : null,
       h('button', { type: 'button', 'aria-label': 'Close', onclick: closePopover }, icon('close'))));
   showPopover(anchor);
   pop.querySelector('button').focus();
@@ -1594,6 +1661,7 @@ const sortKeys = (o) => Object.keys(o).sort((a, b) => a.localeCompare(b, 'en', {
 // Hidden variables (popover → Hide) are left out of the expanded lists, but counted. "(n hidden)" next to a section header shows them again
 // (muted, so they can be unhidden from the popover); hovering it lists them.
 const isHidden = (kind, name) => (S.settings.hidden ?? []).includes(pinKey(kind, name));
+const hidden = (section) => (S.settings.hide_detail_sections ?? []).includes(section);
 function hiddenToggle(kind, e) {
   const hid = tipRows(e, kind).filter(([name]) => name && isHidden(kind, name));
   if (!hid.length) return null;
@@ -1604,13 +1672,18 @@ function hiddenToggle(kind, e) {
   b.addEventListener('mouseleave', hidePillTip);
   return b;
 }
-function kv(obj, emptyText, kind, pinnable = true) {
+function kv(obj, emptyText, kind, pinnable = true, tabId) {
   const all = sortKeys(obj ?? {});
   if (!all.length) return h('p', { class: 'muted' }, emptyText);
   const hides = kind && pinnable;
   const keys = hides && !S.revealed.has(kind) ? all.filter((k) => !isHidden(kind, k)) : all;
   if (!keys.length) return null;
-  return h('dl', { class: 'kv' }, keys.map((k) => [h('dt', { class: hides && isHidden(kind, k) ? 'is-hidden' : '' }, kind ? (pinnable ? varChip(kind, k) : chip(kind, k)) : k, kind && pinnable ? nameTag(kind, k) : null), h('dd', {}, Array.isArray(obj[k]) && obj[k].every((x) => typeof x !== 'object') ? obj[k].join(' | ') : valueNode(obj[k]))]));
+  return h('dl', { class: 'kv' }, keys.map((k) => [
+    h('dt', { class: hides && isHidden(kind, k) ? 'is-hidden' : '' },
+      kind ? (pinnable ? varChip(kind, k) : chip(kind, k)) : k,
+      kind && pinnable ? nameTag(kind, k) : null),
+    h('dd', {}, Array.isArray(obj[k]) && obj[k].every((x) => typeof x !== 'object') ? obj[k].join(' | ') : valueNode(obj[k])),
+  ]));
 }
 function hitDetail(e) {
   const r = S.requests.get(e.capture_id);
@@ -1645,9 +1718,9 @@ function hitDetail(e) {
       ['Tab', `${tab.badge} · ${tab.title}`], ['Parse status', e.parse_status],
     ].filter(Boolean).map(row)), h('p', {}, copy(JSON.stringify(e, null, 2), 'JSON'))),
     group('events', [`Events (${e.events.length}) `, hiddenToggle('ev', e)], e.events.length ? h('dl', { class: 'kv kv-ev' }, e.events.filter((x) => S.revealed.has('ev') || !isHidden('ev', x.name)).map((x) => [h('dt', { class: isHidden('ev', x.name) ? 'is-hidden' : '' }, varChip('ev', x.name), nameTag('ev', x.name)), h('dd', {}, x.value != null ? String(x.value) : '✓', x.serial != null ? ` serial ${x.serial}` : '')])) : h('p', { class: 'muted' }, 'No events in this hit.')),
-    group('variables', `Variables (${n(e.evars) + n(e.props) + n(e.list_vars) + n(e.hierarchies)})`,
-      h('h3', {}, `eVars (${n(e.evars)}) `, hiddenToggle('evar', e)), kv(e.evars, 'No eVars.', 'evar'),
-      h('h3', {}, `Props (${n(e.props)}) `, hiddenToggle('prop', e)), kv(e.props, 'No props.', 'prop'),
+    !hidden('variables') && group('variables', `Variables (${n(e.evars) + n(e.props) + n(e.list_vars) + n(e.hierarchies)})`,
+      h('h3', {}, `eVars (${n(e.evars)}) `, hiddenToggle('evar', e)), kv(e.evars, 'No eVars.', 'evar', true, e.tab_id),
+      h('h3', {}, `Props (${n(e.props)}) `, hiddenToggle('prop', e)), kv(e.props, 'No props.', 'prop', true, e.tab_id),
       n(e.list_vars) ? [h('h3', {}, 'List variables ', hiddenToggle('list', e)), kv(e.list_vars, 'None.', 'list')] : null,
       n(e.hierarchies) ? [h('h3', {}, 'Hierarchies ', hiddenToggle('hier', e)), kv(e.hierarchies, 'None.', 'hier')] : null),
     n(e.context_data) ? group('context', `Context data (${n(e.context_data)})`, kv(e.context_data, 'None.')) : null,
@@ -1670,7 +1743,23 @@ function hitDetail(e) {
           rule ? h('p', { class: 'muted' }, [`Events: ${rule.events.join(', ') || '–'} · Conditions: ${rule.conditions.join(', ') || '–'}${vars.length ? ` · Touches: ${vars.join(', ')}` : ''}${rule.block ? '' : ' · code from runtime (may be minified)'}`]) : null,
           src ? h('pre', { class: 'launch-log' }, src) : h('p', { class: 'muted' }, 'No code found for this rule.')]);
       })) : null,
-    launchOn() && launchSplit().byHit.has(e.event_id) ? group('launch', `Launch debug (${launchSplit().byHit.get(e.event_id).length})`, h('pre', { class: 'launch-log' }, launchSplit().byHit.get(e.event_id).map(logLine).join('\n'))) : null,
+    launchOn() && launchSplit().byHit.has(e.event_id) ? group('launch', `Launch debug (${launchSplit().byHit.get(e.event_id).length})`, (() => {
+      let searchQ = '', levelF = '';
+      const items = launchSplit().byHit.get(e.event_id);
+      const container = h('div', { class: 'log-items' }, items.map((m) => logItem(m, '', '')));
+      const refreshFilter = () => {
+        container.replaceChildren(...items.filter((m) => logItem(m, searchQ, levelF)).map((m) => logItem(m, searchQ, levelF)));
+      };
+      const input = h('input', { type: 'text', placeholder: 'Search...', onkeyup: (ev) => { searchQ = ev.target.value.toLowerCase(); refreshFilter(); } });
+      const levels = ['log', 'debug', 'info', 'warn', 'error'];
+      const levelCounts = Object.fromEntries(levels.map((lvl) => [lvl, items.filter((m) => m.level === lvl).length]));
+      const levelButtons = levels.map((lvl) => {
+        const btn = h('button', { type: 'button', class: 'log-level-btn', title: lvl, onclick: () => { levelF = levelF === lvl ? '' : lvl; btn.classList.toggle('active', levelF === lvl); refreshFilter(); } }, lvl === 'log' ? '○' : lvl === 'debug' ? '→' : lvl === 'info' ? 'ⓘ' : lvl === 'warn' ? '⚠' : '✕', ` ${levelCounts[lvl]}`);
+        return btn;
+      });
+      const wrapper = h('div', { class: 'log-wrapper' }, h('div', { class: 'log-search' }, h('div', { class: 'log-search-input' }, input), h('div', { class: 'log-level-filter' }, levelButtons)), container);
+      return wrapper;
+    })()) : null,
   ];
   return h('div', { class: 'hit-detail', role: 'region', 'aria-label': 'Hit details' }, notice, groups);
 }
